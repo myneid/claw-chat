@@ -176,10 +176,11 @@ def main(s):
         put(h-6,x,'─'*width,c.A_DIM)
         put(h-5,x,'Thinking…' if busy[room] else 'MESSAGE',c.color_pair(3))
         draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
-        for j,line in enumerate(draftlines[-2:]): put(h-4+j,x,line+('▏' if j==len(draftlines[-2:])-1 else ''))
+        for j,line in enumerate(draftlines[-2:]): put(h-4+j,x,line)
+        caret=s.getyx() if draftlines[-1] else (max(0,h-4+min(1,len(draftlines)-1)),min(x,w-1))
         put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat ',c.A_REVERSE)
         put(h-1,44,'^T new · Enter send · Tab chat · ^N newline · PgUp/Dn',c.A_DIM)
-        s.refresh()
+        s.move(*caret); s.refresh()
         placements=[(4+y-top,x+dx,cw,rh,d) for y,dx,cw,rh,d in anchors if top<=y and y+rh<=top+visible]
         if placements!=painted:
             draw_images(placements,painted); painted=placements
@@ -233,4 +234,15 @@ def main(s):
         elif k=='\x0e': drafts[room]+='\n'
         elif isinstance(k,str) and k.isprintable(): drafts[room]+=k
 
-if __name__=='__main__': c.wrapper(main)
+if __name__=='__main__':
+    def run(s):
+        try:
+            c.curs_set(1)
+        except c.error:
+            pass
+        try:
+            sys.stdout.write('\033[5 q'); sys.stdout.flush()  # native blinking beam
+            main(s)
+        finally:
+            sys.stdout.write('\033[0 q'); sys.stdout.flush()
+    c.wrapper(run)
