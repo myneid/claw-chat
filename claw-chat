@@ -59,7 +59,7 @@ def reply(room, sid, prompt):
 
 def main(s):
     c.raw(); c.use_default_colors()
-    for i,color in enumerate([c.COLOR_CYAN,c.COLOR_MAGENTA,c.COLOR_GREEN],1): c.init_pair(i,color,-1)
+    for i,color in enumerate([c.COLOR_CYAN,c.COLOR_MAGENTA,c.COLOR_GREEN,231 if c.COLORS>=256 else 15 if c.COLORS>=16 else c.COLOR_WHITE],1): c.init_pair(i,color,-1)
     s.keypad(True); s.timeout(65); c.mousemask(c.ALL_MOUSE_EVENTS)
     names=['Workbench','Scratchpad']; ids=[str(uuid.uuid4()) for _ in names]
     chats=[[('Old Charlie','Write a message below, or switch chats.' if args.live else 'Offline playground. Send a message to try streaming, or view the inline image.\n![wave]('+SAMPLE+')')] for _ in names]
@@ -164,7 +164,7 @@ def main(s):
                 span=max(len(who),max(map(len,lines)))
                 pad=' '*max(0,width-span-4) if mine else ''
                 rows.append((pad+'╭─'+who+'─'*(span-len(who)+1)+'╮',color|c.A_BOLD))
-                rows.extend((pad+'│ '+t.ljust(span)+' │',color) for t in lines)
+                rows.extend((pad+'│ '+t.ljust(span)+' │',color,(len(pad)+2,t)) for t in lines)
                 for data in images:
                     cols=min(32,limit); height=min(6,max(1,h-12))
                     anchors.append((len(rows),len(pad)+2,cols,height,data))
@@ -172,7 +172,10 @@ def main(s):
                 rows.extend([(pad+'╰'+'─'*(span+2)+'╯',color),('',0)])
         visible=max(0,h-10); end=max(0,len(rows)-visible)
         top=end if tops[room] is None else min(tops[room],end)
-        for j,(line,a) in enumerate(rows[top:top+visible]): put(4+j,x,line,a)
+        for j,(line,a,*body) in enumerate(rows[top:top+visible]):
+            put(4+j,x,line,a)
+            if body:
+                offset,t=body[0]; put(4+j,x+offset,t,c.color_pair(4) | (c.A_BOLD if c.COLORS<16 else 0))
         put(h-6,x,'─'*width,c.A_DIM)
         put(h-5,x,'Thinking…' if busy[room] else 'MESSAGE',c.color_pair(3))
         draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
