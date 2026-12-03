@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Native, dependency-free OpenClaw chat prototype."""
 import argparse, curses as c, json, os, queue, shutil, subprocess, threading, time, uuid
+import re, base64, sys
 from pathlib import Path
 from textwrap import wrap
 
@@ -10,6 +11,27 @@ parser.add_argument('--demo', action='store_true', help='use offline sample chat
 args = parser.parse_args()
 args.live = not args.demo
 events = queue.Queue()
+
+SAMPLE='https://raw.githubusercontent.com/myneid/claw-chat/feature/native-terminal-chat/preview.png'
+IMAGE=re.compile(r'!\[[^\]\n]*\]\(([^)\s]+)\)')
+def png_data(uri):
+    if uri==SAMPLE:
+        return base64.b64encode(Path(__file__).with_name('preview.png').read_bytes()).decode()
+    if uri.startswith('data:image/png;base64,'):
+        data=uri.split(',',1)[1]
+        if len(data)<=8000000 and data.startswith('iVBORw0KGgo') and re.fullmatch(r'[A-Za-z0-9+/]+=*',data):
+            return data
+
+def draw_images(items,old):
+    out=['\0337']
+    for i in range(len(old)):
+        out.append(f'\033_Ga=d,d=I,i={94000+i},q=2;\033\\')
+    for i,(y,x,cols,rows,data) in enumerate(items):
+        out.append(f'\033[{y+1};{x+1}H')
+        for j in range(0,len(data),4096):
+            header=f'a=T,f=100,i={94000+i},c={cols},r={rows},C=1,q=2,' if not j else ''
+            out.append(f'\033_G{header}m={int(j+4096<len(data))};{data[j:j+4096]}\033\\')
+    sys.stdout.write(''.join(out)+'\0338'); sys.stdout.flush()
 
 def reply(room, sid, prompt):
     try:
@@ -33,7 +55,7 @@ def main(s):
     for i,color in enumerate([c.COLOR_CYAN,c.COLOR_MAGENTA,c.COLOR_GREEN],1): c.init_pair(i,color,-1)
     s.keypad(True); s.timeout(65); c.mousemask(c.ALL_MOUSE_EVENTS)
     names=['Workbench','Scratchpad']; ids=[str(uuid.uuid4()) for _ in names]
-    chats=[[('Old Charlie','Write a message below, or switch chats.' if args.live else 'Offline playground. Send a message to try streaming, or click Preview to see native Kitty graphics.')] for _ in names]
+    chats=[[('Old Charlie','Write a message below, or switch chats.' if args.live else 'Offline playground. Send a message to try streaming, or view the inline image.\n![wave]('+SAMPLE+')')] for _ in names]
     if args.live:
         proc = subprocess.run(['openclaw','gateway','call','sessions.list','--params',json.dumps({'includeDerivedTitles':True,'limit':1000}),'--json'],capture_output=True,text=True,timeout=30)
         if proc.returncode: raise SystemExit('Cannot load OpenClaw sessions: '+proc.stderr[-400:])
@@ -52,10 +74,12 @@ def main(s):
             for m in json.loads(out.stdout)['messages']:
                 if m.get('role') not in ('user','assistant'): continue
                 v=m.get('content',[])
-                t=v if isinstance(v,str) else '\n'.join(b.get('text','') for b in v if isinstance(b,dict) and b.get('type')=='text')
+                t=v if isinstance(v,str) else '\n'.join((b.get('text','') if b.get('type')=='text' else '![](data:image/png;base64,'+b['data']+')') for b in v if isinstance(b,dict) and (b.get('type')=='text' or (b.get('type')=='image' and b.get('mimeType')=='image/png' and isinstance(b.get('data'),str))))
                 if t.strip(): rows.append(('You' if m['role']=='user' else 'Old Charlie',t))
             history.put((r,rows))
         except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))]))
+    painted=[]
+    graphics=bool(os.getenv("KITTY_WINDOW_ID") or os.getenv("TERM")=="xterm-kitty")
     cachekey=None
     while True:
         if args.live and room not in fetched:
@@ -81,19 +105,31 @@ def main(s):
             for j in range(start,min(len(names),start+cap)): put(5+j-start,1,(' ▸ ' if room==j else '   ')+names[j][:side-5],c.A_REVERSE if room==j else 0)
             for y in range(2,h-1): put(y,side-1,'│',c.A_DIM)
         put(2,x,names[room],c.A_BOLD)
-        signature=(room,width,len(chats[room]),chats[room][-1] if chats[room] else None)
+        signature=(room,width,h,len(chats[room]),chats[room][-1] if chats[room] else None)
         if signature!=cachekey:
             cachekey=signature
+            anchors=[]
             rows=[]
             for who,msg in chats[room]:
                 mine=who=='You'
                 color=c.color_pair(2 if mine else 1)
                 limit=max(1,width*4//5-4)
+                images=[]
+                def extract(match):
+                    data=png_data(match[1]) if graphics else None
+                    if data:
+                        images.append(data); return '[Image]'
+                    return '[Image not displayed]' if match[1].startswith('data:') else match[0]
+                msg=IMAGE.sub(extract,msg)
                 lines=[t for line in msg.split('\n') for t in wrap(''.join(ch for ch in line if ch.isprintable()),limit) or ['']]
                 span=max(len(who),max(map(len,lines)))
                 pad=' '*max(0,width-span-4) if mine else ''
                 rows.append((pad+'╭─'+who+'─'*(span-len(who)+1)+'╮',color|c.A_BOLD))
                 rows.extend((pad+'│ '+t.ljust(span)+' │',color) for t in lines)
+                for data in images:
+                    cols=min(32,limit); height=min(6,max(1,h-12))
+                    anchors.append((len(rows),len(pad)+2,cols,height,data))
+                    rows.extend([('',0)]*height)
                 rows.extend([(pad+'╰'+'─'*(span+2)+'╯',color),('',0)])
         visible=max(0,h-10); end=max(0,len(rows)-visible)
         top=end if tops[room] is None else min(tops[room],end)
@@ -105,6 +141,9 @@ def main(s):
         put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat ',c.A_REVERSE)
         put(h-1,44,'^T new · Enter send · Tab chat · ^N newline · PgUp/Dn',c.A_DIM)
         s.refresh()
+        placements=[(4+y-top,x+dx,cw,rh,d) for y,dx,cw,rh,d in anchors if top<=y and y+rh<=top+visible]
+        if placements!=painted:
+            draw_images(placements,painted); painted=placements
         try: k=s.get_wch()
         except c.error: continue
         if k==c.KEY_MOUSE:
@@ -117,7 +156,9 @@ def main(s):
             elif my==h-1 and mx<30: k='\n' if mx<6 else '\t' if mx<14 else '\x10' if mx<24 else '\x18'
             elif side and mx<side and 5<=my<5+min(cap,len(names)-start): room=start+my-5; continue
             else: continue
-        if k=='\x18': break
+        if k=='\x18':
+            if painted: draw_images([],painted)
+            break
         if k in ('\t',c.KEY_DOWN): room=(room+1)%len(names)
         elif k in (c.KEY_BTAB,c.KEY_UP): room=(room-1)%len(names)
         elif k=='\x14':
