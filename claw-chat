@@ -23,15 +23,21 @@ def png_data(uri):
         if len(data)<=8000000 and data.startswith('iVBORw0KGgo') and re.fullmatch(r'[A-Za-z0-9+/]+=*',data):
             return data
 
+def graphics_packet(command):
+    # Let tmux handle cursor positioning, but pass each graphics APC to Wink.
+    if os.getenv('TMUX'):
+        return '\033Ptmux;'+command.replace('\033','\033\033')+'\033\\'
+    return command
+
 def draw_images(items,old):
     out=['\0337']
     for i in range(len(old)):
-        out.append(f'\033_Ga=d,d=I,i={94000+i},q=2;\033\\')
+        out.append(graphics_packet(f'\033_Ga=d,d=I,i={94000+i},q=2;\033\\'))
     for i,(y,x,cols,rows,data) in enumerate(items):
         out.append(f'\033[{y+1};{x+1}H')
         for j in range(0,len(data),4096):
             header=f'a=T,f=100,i={94000+i},c={cols},r={rows},C=1,q=2,' if not j else ''
-            out.append(f'\033_G{header}m={int(j+4096<len(data))};{data[j:j+4096]}\033\\')
+            out.append(graphics_packet(f'\033_G{header}m={int(j+4096<len(data))};{data[j:j+4096]}\033\\'))
     sys.stdout.write(''.join(out)+'\0338'); sys.stdout.flush()
 
 def reply(room, sid, prompt):
@@ -102,7 +108,7 @@ def main(s):
                 except (OSError,ValueError,subprocess.SubprocessError): continue
         threading.Thread(target=watch,daemon=True).start()
     painted=[]
-    graphics=bool(os.getenv("KITTY_WINDOW_ID") or os.getenv("TERM")=="xterm-kitty")
+    graphics=bool(os.getenv("TMUX") or os.getenv("TERM_PROGRAM","").lower()=="wink" or os.getenv("KITTY_WINDOW_ID") or os.getenv("TERM")=="xterm-kitty")
     cachekey=None
     while True:
         while not updates.empty():
