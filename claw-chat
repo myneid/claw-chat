@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Native, dependency-free OpenClaw chat prototype."""
+import argparse, curses as c, json, os, queue, shutil, subprocess, threading, time, uuid
+from pathlib import Path
+from textwrap import wrap
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--live', action='store_true', help='send submitted messages to OpenClaw')
+parser.add_argument('--demo', action='store_true', help='use offline sample chats')
+args = parser.parse_args()
+args.live = not args.demo
+events = queue.Queue()
+
+def reply(room, sid, prompt):
+    try:
+        if args.live:
+            p = subprocess.run(['openclaw','agent','--session-key',sid,'--message-file','-','--json'],
+                               input=prompt, capture_output=True, text=True, timeout=600)
+            if p.returncode: raise ValueError(p.stderr[-600:] or 'Agent command failed')
+            obj = json.loads(p.stdout)
+            payloads = obj.get('result',obj).get('payloads',[])
+            msg = '\n'.join(x['text'] for x in payloads if x.get('text'))
+            if not msg: raise ValueError('No text payload returned.')
+            events.put((room,msg))
+        else:
+            for word in ('This is an offline streaming preview. Switch chats while this is arriving; your draft and reading position stay in their own chat.').split():
+                events.put((room,word+' ')); time.sleep(.075)
+    except Exception as e: events.put((room,'Error: '+str(e)))
+    finally: events.put((room,None))
+
+def main(s):
+    c.raw(); c.use_default_colors()
+    for i,color in enumerate([c.COLOR_CYAN,c.COLOR_MAGENTA,c.COLOR_GREEN],1): c.init_pair(i,color,-1)
+    s.keypad(True); s.timeout(65); c.mousemask(c.ALL_MOUSE_EVENTS)
+    names=['Workbench','Scratchpad']; ids=[str(uuid.uuid4()) for _ in names]
+    chats=[[('Old Charlie','Write a message below, or switch chats.' if args.live else 'Offline playground. Send a message to try streaming, or click Preview to see native Kitty graphics.')] for _ in names]
+    if args.live:
+        proc = subprocess.run(['openclaw','gateway','call','sessions.list','--params',json.dumps({'includeDerivedTitles':True,'limit':1000}),'--json'],capture_output=True,text=True,timeout=30)
+        if proc.returncode: raise SystemExit('Cannot load OpenClaw sessions: '+proc.stderr[-400:])
+        sessions=sorted((r for r in json.loads(proc.stdout)['sessions'] if r.get('key') and r.get('visibility')!='hidden'),key=lambda r:r.get('updatedAt') or 0,reverse=True)
+        if not sessions: raise SystemExit('No existing sessions found. Use --demo for the offline playground.')
+        ids=[r['key'] for r in sessions]
+        names=[r.get('label') or r.get('title') or r.get('displayName') or r.get('derivedTitle') or 'Untitled '+r['key'][-8:] for r in sessions]
+        chats=[[] for _ in ids]
+    drafts=['']*len(ids); tops=[None]*len(ids); busy=[False]*len(ids); room=0; sidebar=True
+    fetched=set(); history=queue.Queue(); loading=set()
+    def fetch(r):
+        try:
+            out=subprocess.run(['openclaw','gateway','call','chat.history','--params',json.dumps({'sessionKey':ids[r],'limit':80}),'--json'],capture_output=True,text=True,timeout=20)
+            if out.returncode: raise ValueError(out.stderr[-300:] or 'Gateway unavailable')
+            rows=[]
+            for m in json.loads(out.stdout)['messages']:
+                if m.get('role') not in ('user','assistant'): continue
+                v=m.get('content',[])
+                t=v if isinstance(v,str) else '\n'.join(b.get('text','') for b in v if isinstance(b,dict) and b.get('type')=='text')
+                if t.strip(): rows.append(('You' if m['role']=='user' else 'Old Charlie',t))
+            history.put((r,rows))
+        except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))]))
+    cachekey=None
+    while True:
+        if args.live and room not in fetched:
+            fetched.add(room); loading.add(room); chats[room]=[('Notice','Loading history…')]
+            threading.Thread(target=fetch,args=(room,),daemon=True).start()
+        while not history.empty():
+            r,rows=history.get_nowait(); chats[r]=rows; loading.discard(r)
+        while not events.empty():
+            r,chunk=events.get()
+            if chunk is None: busy[r]=False
+            else: chats[r][-1]=('Old Charlie',chats[r][-1][1]+chunk)
+        h,w=s.getmaxyx(); s.erase()
+        def put(y,x,t,a=0):
+            if 0<=y<h and 0<=x<w:
+                try: s.addnstr(y,x,t,max(0,w-x-1),a)
+                except c.error: pass
+        side=min(40,w//3) if sidebar and w>=68 else 0; x=side+2; width=max(1,w-x-3)
+        put(0,1,'◈  Old Charlie',c.A_BOLD|c.color_pair(1))
+        put(0,max(16,w-18),'LIVE AGENT' if args.live else 'OFFLINE DEMO',c.color_pair(3))
+        if side:
+            put(3,1,'CONVERSATIONS',c.A_DIM)
+            cap=max(1,h-7); start=(room//cap)*cap
+            for j in range(start,min(len(names),start+cap)): put(5+j-start,1,(' ▸ ' if room==j else '   ')+names[j][:side-5],c.A_REVERSE if room==j else 0)
+            for y in range(2,h-1): put(y,side-1,'│',c.A_DIM)
+        put(2,x,names[room],c.A_BOLD)
+        signature=(room,width,len(chats[room]),chats[room][-1] if chats[room] else None)
+        if signature!=cachekey:
+            cachekey=signature
+            rows=[]
+            for who,msg in chats[room]:
+                mine=who=='You'
+                color=c.color_pair(2 if mine else 1)
+                limit=max(1,width*4//5-4)
+                lines=[t for line in msg.split('\n') for t in wrap(''.join(ch for ch in line if ch.isprintable()),limit) or ['']]
+                span=max(len(who),max(map(len,lines)))
+                pad=' '*max(0,width-span-4) if mine else ''
+                rows.append((pad+'╭─'+who+'─'*(span-len(who)+1)+'╮',color|c.A_BOLD))
+                rows.extend((pad+'│ '+t.ljust(span)+' │',color) for t in lines)
+                rows.extend([(pad+'╰'+'─'*(span+2)+'╯',color),('',0)])
+        visible=max(0,h-10); end=max(0,len(rows)-visible)
+        top=end if tops[room] is None else min(tops[room],end)
+        for j,(line,a) in enumerate(rows[top:top+visible]): put(4+j,x,line,a)
+        put(h-6,x,'─'*width,c.A_DIM)
+        put(h-5,x,'Thinking…' if busy[room] else 'MESSAGE',c.color_pair(3))
+        draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
+        for j,line in enumerate(draftlines[-2:]): put(h-4+j,x,line+('▏' if j==len(draftlines[-2:])-1 else ''))
+        put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat ',c.A_REVERSE)
+        put(h-1,44,'^T new · Enter send · Tab chat · ^N newline · PgUp/Dn',c.A_DIM)
+        s.refresh()
+        try: k=s.get_wch()
+        except c.error: continue
+        if k==c.KEY_MOUSE:
+            try: _,mx,my,_,b=c.getmouse()
+            except c.error: continue
+            if b & getattr(c,'BUTTON4_PRESSED',0): k=c.KEY_PPAGE
+            elif b & getattr(c,'BUTTON5_PRESSED',0): k=c.KEY_NPAGE
+            elif not b & (c.BUTTON1_CLICKED|c.BUTTON1_RELEASED): continue
+            elif my==h-1 and 32<=mx<42: k='\x14'
+            elif my==h-1 and mx<30: k='\n' if mx<6 else '\t' if mx<14 else '\x10' if mx<24 else '\x18'
+            elif side and mx<side and 5<=my<5+min(cap,len(names)-start): room=start+my-5; continue
+            else: continue
+        if k=='\x18': break
+        if k in ('\t',c.KEY_DOWN): room=(room+1)%len(names)
+        elif k in (c.KEY_BTAB,c.KEY_UP): room=(room-1)%len(names)
+        elif k=='\x14':
+            sid=str(uuid.uuid4())
+            if args.live:
+                put(h-5,x,'Creating chat…',c.A_BOLD); s.refresh()
+                try:
+                    out=subprocess.run(['openclaw','gateway','call','sessions.create','--params','{"agentId":"main"}','--json'],capture_output=True,text=True,timeout=30)
+                    if out.returncode: raise ValueError(out.stderr[-300:] or 'Gateway unavailable')
+                    sid=json.loads(out.stdout)['key']
+                except Exception as e:
+                    chats[room].append(('Notice','Could not create chat: '+str(e))); continue
+            room=len(ids); ids.append(sid); names.append('New chat'); chats.append([])
+            drafts.append(''); tops.append(None); busy.append(False); fetched.add(room)
+        elif k=='\x02': sidebar=not sidebar
+        elif k==c.KEY_PPAGE: tops[room]=max(0,top-max(1,visible//2))
+        elif k==c.KEY_NPAGE:
+            v=top+max(1,visible//2); tops[room]=None if v>=end else v
+        elif k=='\x10':
+            kitten=shutil.which('kitten') or '/Applications/kitty.app/Contents/MacOS/kitten'
+            if os.environ.get('KITTY_WINDOW_ID') and Path(kitten).exists():
+                s.erase(); put(0,1,'Graphics preview · press any key to return'); s.refresh()
+                subprocess.run([kitten,'icat','--place',f'{max(1,w-4)}x{max(1,h-4)}@2x2','--transfer-mode','stream',str(Path(__file__).resolve().with_name('preview.png'))])
+                s.timeout(-1); s.get_wch(); subprocess.run([kitten,'icat','--clear']); s.timeout(65); s.clear()
+            else: c.beep()
+        elif k in ('\n','\r',c.KEY_ENTER):
+            prompt=drafts[room].strip()
+            if prompt and not busy[room] and room not in loading:
+                chats[room].extend([('You',prompt),('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
+                threading.Thread(target=reply,args=(room,ids[room],prompt),daemon=True).start()
+        elif k in (c.KEY_BACKSPACE,'\x7f','\b'): drafts[room]=drafts[room][:-1]
+        elif k=='\x0e': drafts[room]+='\n'
+        elif isinstance(k,str) and k.isprintable(): drafts[room]+=k
+
+if __name__=='__main__': c.wrapper(main)
