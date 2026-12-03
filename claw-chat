@@ -59,7 +59,7 @@ def reply(room, sid, prompt):
 
 def main(s):
     c.raw(); c.use_default_colors()
-    for i,color in enumerate([c.COLOR_CYAN,c.COLOR_MAGENTA,c.COLOR_GREEN,c.COLOR_WHITE],1): c.init_pair(i,color,-1)
+    for i,color in enumerate([c.COLOR_CYAN,c.COLOR_MAGENTA,c.COLOR_GREEN,231 if c.COLORS>=256 else 15 if c.COLORS>=16 else c.COLOR_WHITE],1): c.init_pair(i,color,-1)
     s.keypad(True); s.timeout(65); c.mousemask(c.ALL_MOUSE_EVENTS)
     names=['Workbench','Scratchpad']; ids=[str(uuid.uuid4()) for _ in names]
     chats=[[('Old Charlie','Write a message below, or switch chats.' if args.live else 'Offline playground. Send a message to try streaming, or view the inline image.\n![wave]('+SAMPLE+')')] for _ in names]
@@ -175,7 +175,7 @@ def main(s):
         for j,(line,a,*body) in enumerate(rows[top:top+visible]):
             put(4+j,x,line,a)
             if body:
-                offset,t=body[0]; put(4+j,x+offset,t,c.color_pair(4))
+                offset,t=body[0]; put(4+j,x+offset,t,c.color_pair(4) | (c.A_BOLD if c.COLORS<16 else 0))
         put(h-6,x,'─'*width,c.A_DIM)
         put(h-5,x,'Thinking…' if busy[room] else 'MESSAGE',c.color_pair(3))
         draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
