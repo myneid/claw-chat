@@ -154,6 +154,15 @@ def reply(room, sid, prompt):
     except Exception as e: events.put((room,'Error: '+str(e)))
     finally: events.put((room,None))
 
+COMMAND_HELP='/btw <question> (or /side) · /stop · /status · /new · /help or /commands'
+def slash_rpc(cmd, sid, question):
+    method,params=('chat.abort',{'sessionKey':sid}) if cmd=='/stop' else ('sessions.companion.ask',{'sessionKey':sid,'question':question})
+    out=subprocess.run(['openclaw','gateway','call',method,'--params',json.dumps(params),'--timeout','120000','--json'],capture_output=True,text=True,timeout=125)
+    if out.returncode: raise ValueError(out.stderr.strip()[-400:] or 'Gateway request failed')
+    res=json.loads(out.stdout)
+    if cmd=='/stop': return 'Stopped.' if res.get('aborted') else 'No active run was stopped.'
+    return res['answer']
+
 def main(s):
     c.raw(); c.use_default_colors()
     for i,color in enumerate([c.COLOR_CYAN,c.COLOR_MAGENTA,c.COLOR_GREEN,231 if c.COLORS>=256 else 15 if c.COLORS>=16 else c.COLOR_WHITE],1): c.init_pair(i,color,-1)
@@ -237,6 +246,11 @@ def main(s):
         threading.Thread(target=watch,daemon=True).start()
     painted=[]
     graphics=bool(os.getenv("TMUX") or os.getenv("TERM_PROGRAM","").lower()=="wink" or os.getenv("KITTY_WINDOW_ID") or os.getenv("TERM")=="xterm-kitty")
+    notices={}; command_results=queue.Queue()
+    def execute_command(r,sid,cmd,question):
+        try: msg=slash_rpc(cmd,sid,question)
+        except Exception as err: msg=str(err)
+        command_results.put((r,cmd,msg))
     cachekey=None
     while True:
         while not activity.empty():
@@ -291,12 +305,14 @@ def main(s):
                 for n,j in enumerate(order[start:start+cap]): put(5+n,1,(' ● ' if j in unread else ' ▸ ' if j==room else '   ')+names[j][:side-5],c.A_REVERSE if room==j else 0)
             for y in range(2,h-1): put(y,side-1,'│',c.A_DIM)
         put(2,x,names[room],c.A_BOLD)
-        signature=(room,width,h,len(chats[room]),chats[room][-1] if chats[room] else None)
+        while not command_results.empty():
+            r,cmd,msg=command_results.get_nowait(); notices.setdefault(r,[]).append((cmd,msg))
+        signature=(len(notices.get(room,[])),room,width,h,len(chats[room]),chats[room][-1] if chats[room] else None)
         if signature!=cachekey:
             cachekey=signature
             anchors=[]
             rows=[]
-            for who,msg in chats[room]:
+            for who,msg in chats[room]+notices.get(room,[]):
                 if who=='Old Charlie': who=agents[agent]
                 mine=who=='You'
                 color=c.color_pair(2 if mine else 1)
@@ -372,6 +388,22 @@ def main(s):
                 agent=anames[agentstart+my-5]; picker=False; start=0; continue
             elif side and mx<side and not picker and 5<=my<5+min(cap,len(order)-start): room=order[start+my-5]; unread.discard(room); continue
             else: continue
+        if k in ('\n','\r',c.KEY_ENTER) and drafts[room].strip().startswith('/'):
+            cmd,*rest=drafts[room].strip().split(None,1); arg=rest[0] if rest else ''
+            cmd=cmd.lower()
+            drafts[room]=''; tops[room]=None
+            if cmd=='/new' and not arg: k='\x14'
+            else:
+                if cmd in ('/','/help','/commands'): msg=COMMAND_HELP
+                elif cmd=='/status': msg=names[room]+' · '+('Thinking' if busy[room] or ids[room] in running else 'Idle')
+                elif cmd not in ('/btw','/side','/stop'): msg='Unsupported command. '+COMMAND_HELP
+                elif room==empty or not args.live: msg='Select a live session first.'
+                elif cmd=='/stop' and arg: msg='Usage: /stop'
+                elif cmd!='/stop' and not 1<=len(arg)<=400: msg='Enter a side question (1–400 characters).'
+                else:
+                    threading.Thread(target=execute_command,args=(room,ids[room],cmd,arg),daemon=True).start()
+                    msg='Stop requested…' if cmd=='/stop' else 'Side question: '+arg
+                notices.setdefault(room,[]).append((cmd,msg)); continue
         if k=='\x18':
             if painted: draw_images([],painted)
             break
