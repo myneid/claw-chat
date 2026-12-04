@@ -161,6 +161,10 @@ def main(s):
                 if t.strip(): rows.append(('You' if m['role']=='user' else 'Old Charlie',t))
             history.put((r,rows))
         except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))]))
+    def active_keys(rows):
+        return {r["key"] for r in rows if r.get("hasActiveRun", r.get("status")=="running") or r.get("activeRunIds")}
+    running=active_keys(sessions) if args.live else set()
+    activity=queue.Queue()
     unread=set(); updates=queue.Queue()
     def incoming(r):
         unread.add(r)
@@ -176,7 +180,9 @@ def main(s):
                 time.sleep(12)
                 try:
                     out=subprocess.run(proc.args,capture_output=True,text=True,timeout=30,check=True)
-                    for row in json.loads(out.stdout)['sessions']:
+                    snapshot=json.loads(out.stdout)['sessions']
+                    activity.put(active_keys(snapshot))
+                    for row in snapshot:
                         key=row.get('key'); last=row.get('lastAssistantMessage')
                         if not key or row.get('visibility')=='hidden': continue
                         if last and previous.get(key)!=last: updates.put(row)
@@ -187,6 +193,7 @@ def main(s):
     graphics=bool(os.getenv("TMUX") or os.getenv("TERM_PROGRAM","").lower()=="wink" or os.getenv("KITTY_WINDOW_ID") or os.getenv("TERM")=="xterm-kitty")
     cachekey=None
     while True:
+        while not activity.empty(): running=activity.get_nowait()
         while not updates.empty():
             row=updates.get_nowait(); key=row['key']
             if key not in ids:
@@ -253,7 +260,7 @@ def main(s):
             if body:
                 offset,t=body[0]; put(4+j,x+offset,t,c.color_pair(4) | (c.A_BOLD if c.COLORS<16 else 0))
         put(h-6,x,'─'*width,c.A_DIM)
-        put(h-5,x,'Thinking…' if busy[room] else 'MESSAGE',c.color_pair(3))
+        put(h-5,x,'Thinking…' if busy[room] or ids[room] in running else 'MESSAGE',c.color_pair(3))
         draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
         for j,line in enumerate(draftlines[-2:]): put(h-4+j,x,line)
         caret=s.getyx() if draftlines[-1] else (max(0,h-4+min(1,len(draftlines)-1)),min(x,w-1))
