@@ -25,7 +25,7 @@ def png_data(uri):
 
 def thumbnail(raw):
     if not raw or len(raw)>8_000_000: return None
-    if not raw.startswith((b'\xff\xd8\xff',b'\x89PNG\r\n\x1a\n')): return None
+    if not (raw.startswith((b'\xff\xd8\xff',b'\x89PNG\r\n\x1a\n')) or (raw[:4]==b'RIFF' and raw[8:12]==b'WEBP')): return None
     try:
         with tempfile.TemporaryDirectory() as tmp:
             src=Path(tmp)/'source'; dst=Path(tmp)/'thumb.png'
@@ -34,7 +34,39 @@ def thumbnail(raw):
             return '![](data:image/png;base64,'+base64.b64encode(dst.read_bytes()).decode()+')'
     except (OSError,subprocess.SubprocessError): return None
 
-def history_text(content):
+from functools import lru_cache
+from urllib.parse import urlsplit
+import http.client
+
+@lru_cache(maxsize=1)
+def gateway_origin():
+    out=subprocess.run(['openclaw','gateway','status','--json'],capture_output=True,check=True,timeout=15)
+    return urlsplit(json.loads(out.stdout)['rpc']['url'])
+
+@lru_cache(maxsize=24)
+def gateway_thumbnail(session, artifact):
+    # Use session-scoped RPC; never follow URLs supplied by a chat message.
+    params={'sessionKey':session,'artifactId':artifact,'previewWidth':320}
+    result=subprocess.run(['openclaw','gateway','call','artifacts.download','--params',
+                           json.dumps(params),'--json'],capture_output=True,check=True,timeout=15)
+    obj=json.loads(result.stdout)
+    if obj.get('url'):
+        link=urlsplit(obj['url']); origin=gateway_origin()
+        if link.netloc or link.scheme or not (link.path.startswith('/__openclaw__/file-preview/') or re.match(r'^/api/[^/]+/media/',link.path)):
+            raise ValueError('Not a gateway preview')
+        if origin.scheme not in ('ws','wss'): raise ValueError('Invalid gateway')
+        conn=(http.client.HTTPSConnection if origin.scheme=='wss' else http.client.HTTPConnection)(origin.hostname,origin.port,timeout=10)
+        try:
+            conn.request('GET',link.path+('?' +link.query if link.query else ''))
+            res=conn.getresponse()
+            if res.status!=200: raise ValueError('Preview unavailable')
+            return thumbnail(res.read(8_000_001))
+        finally: conn.close()
+    data=obj.get('data','')
+    if obj.get('encoding')!='base64' or not 0<len(data)<=2000000: raise ValueError('No preview bytes')
+    return thumbnail(base64.b64decode(data,validate=True))
+
+def history_text(content,session=None):
     parts=[]
     blocks=[{'type':'text','text':content}] if isinstance(content,str) else content or []
     for b in blocks:
@@ -61,6 +93,9 @@ def history_text(content):
             if isinstance(data,str) and len(data)<=10_666_668 and mime=='image/jpeg':
                 try: img=thumbnail(base64.b64decode(data,validate=True))
                 except (ValueError,binascii.Error): pass
+            if not img and session and isinstance(b.get('artifactId'),str):
+                try: img=gateway_thumbnail(session,b['artifactId'])
+                except (OSError,ValueError,subprocess.SubprocessError): pass
             parts.append(img or '[Image unavailable]')
     return '\n'.join(parts)
 
@@ -122,7 +157,7 @@ def main(s):
             for m in json.loads(out.stdout)['messages']:
                 if m.get('role') not in ('user','assistant'): continue
                 v=m.get('content',[])
-                t=history_text(v)
+                t=history_text(v,ids[r])
                 if t.strip(): rows.append(('You' if m['role']=='user' else 'Old Charlie',t))
             history.put((r,rows))
         except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))]))
