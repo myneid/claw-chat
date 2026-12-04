@@ -9,6 +9,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--live', action='store_true', help='send submitted messages to OpenClaw')
 parser.add_argument('--demo', action='store_true', help='use offline sample chats')
 parser.add_argument('--quiet',action='store_true',help='disable incoming reply alerts')
+parser.add_argument('--private-alerts',action='store_true',help='ring without showing chat names or reply text')
 args = parser.parse_args()
 args.live = not args.demo
 events = queue.Queue()
@@ -39,6 +40,22 @@ def draw_images(items,old):
             header=f'a=T,f=100,i={94000+i},c={cols},r={rows},C=1,q=2,' if not j else ''
             out.append(graphics_packet(f'\033_G{header}m={int(j+4096<len(data))};{data[j:j+4096]}\033\\'))
     sys.stdout.write(''.join(out)+'\0338'); sys.stdout.flush()
+
+def preview_text(value,limit):
+    if not isinstance(value,str): return ''
+    value=' '.join(''.join(ch if ch.isprintable() else ' ' for ch in value).split())
+    return value if len(value)<=limit else value[:limit-1]+'…'
+
+def notify_reply(name,text):
+    # Pass user-controlled text as arguments, never executable AppleScript.
+    script=('on run argv\n'
+            'display notification (item 2 of argv) with title "Claw Chat" '
+            'subtitle (item 1 of argv) sound name "Glass"\nend run')
+    try:
+        subprocess.run(['/usr/bin/osascript','-e',script,'--',preview_text(name,60) or 'Conversation',
+                        preview_text(text,120) or 'New reply'],capture_output=True,check=True,timeout=6)
+    except (OSError,subprocess.SubprocessError):
+        sys.stdout.write('\a'); sys.stdout.flush()
 
 def reply(room, sid, prompt):
     try:
@@ -86,9 +103,12 @@ def main(s):
             history.put((r,rows))
         except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))]))
     unread=set(); updates=queue.Queue()
-    def incoming(r):
+    def incoming(r,text):
         unread.add(r)
         if not args.quiet:
+            if sys.platform=='darwin' and not args.private_alerts:
+                threading.Thread(target=notify_reply,args=(names[r],text),daemon=True).start()
+                return
             sys.stdout.write('\a')
             if os.getenv('KITTY_WINDOW_ID'):
                 sys.stdout.write('\033]99;o=unfocused;Claw Chat: new reply\033\\')
@@ -118,7 +138,8 @@ def main(s):
                 chats.append([]); drafts.append(''); tops.append(None); busy.append(False)
             r=ids.index(key)
             if not busy[r]: fetched.discard(r)
-            incoming(r)
+            last=row.get("lastAssistantMessage")
+            incoming(r,last.get("text") if isinstance(last,dict) else last)
         if args.live and room not in fetched:
             fetched.add(room); loading.add(room); chats[room]=[('Notice','Loading history…')]
             threading.Thread(target=fetch,args=(room,),daemon=True).start()
@@ -128,7 +149,7 @@ def main(s):
             r,chunk=events.get()
             if chunk is None:
                 busy[r]=False
-                if not args.live: incoming(r)
+                if not args.live: incoming(r,chats[r][-1][1])
             else: chats[r][-1]=('Old Charlie',chats[r][-1][1]+chunk)
         h,w=s.getmaxyx(); s.erase()
         def put(y,x,t,a=0):
