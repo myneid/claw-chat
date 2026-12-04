@@ -161,7 +161,7 @@ def main(s):
     names=['Workbench','Scratchpad']; ids=[str(uuid.uuid4()) for _ in names]
     chats=[[('Old Charlie','Write a message below, or switch chats.' if args.live else 'Offline playground. Send a message to try streaming, or view the inline image.\n![wave]('+SAMPLE+')')] for _ in names]
     if args.live:
-        proc = subprocess.run(['openclaw','gateway','call','sessions.list','--params',json.dumps({'activeOnly':True,'sortBy':'activity','excludeCron':True,'excludeSubagents':True,'includeLastMessage':True,'includeDerivedTitles':True,'limit':1000}),'--json'],capture_output=True,text=True,timeout=30)
+        proc = subprocess.run(['openclaw','gateway','call','sessions.list','--params',json.dumps({'archived':False,'excludeSystem':True,'sortBy':'activity','excludeCron':True,'excludeSubagents':True,'includeLastMessage':True,'includeDerivedTitles':True,'limit':1000}),'--json'],capture_output=True,text=True,timeout=30)
         if proc.returncode: raise SystemExit('Cannot load OpenClaw sessions: '+proc.stderr[-400:])
         sessions=sorted((r for r in json.loads(proc.stdout)['sessions'] if r.get('key') and r.get('visibility')!='hidden'),key=lambda r:r.get('updatedAt') or 0,reverse=True)
         ids=[r['key'] for r in sessions]
