@@ -227,7 +227,7 @@ def main(s):
             fetched.add(room); loading.add(room); chats[room]=[('Notice','Loading history…')]
             threading.Thread(target=fetch,args=(room,),daemon=True).start()
         while not history.empty():
-            r,rows=history.get_nowait(); chats[r]=rows; loading.discard(r)
+            r,messages=history.get_nowait(); chats[r]=messages; loading.discard(r)
         while not events.empty():
             r,chunk=events.get()
             if chunk is None:
