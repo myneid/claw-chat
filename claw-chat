@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Native, dependency-free OpenClaw chat prototype."""
 import argparse, curses as c, json, os, queue, shutil, subprocess, threading, time, uuid
-import re, base64, sys
+import re, base64, sys, tempfile, binascii
 from pathlib import Path
 from textwrap import wrap
 
@@ -22,6 +22,47 @@ def png_data(uri):
         data=uri.split(',',1)[1]
         if len(data)<=8000000 and data.startswith('iVBORw0KGgo') and re.fullmatch(r'[A-Za-z0-9+/]+=*',data):
             return data
+
+def thumbnail(raw):
+    if not raw or len(raw)>8_000_000: return None
+    if not raw.startswith((b'\xff\xd8\xff',b'\x89PNG\r\n\x1a\n')): return None
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp)/'source'; dst=Path(tmp)/'thumb.png'
+            src.write_bytes(raw)
+            subprocess.run(['/usr/bin/sips','-Z','800','-s','format','png',str(src),'--out',str(dst)],capture_output=True,check=True,timeout=8)
+            return '![](data:image/png;base64,'+base64.b64encode(dst.read_bytes()).decode()+')'
+    except (OSError,subprocess.SubprocessError): return None
+
+def history_text(content):
+    parts=[]
+    blocks=[{'type':'text','text':content}] if isinstance(content,str) else content or []
+    for b in blocks:
+        if not isinstance(b,dict): continue
+        if b.get('type')=='text':
+            text=b.get('text','')
+            # Only resolve OpenClaw inbound cache references, never arbitrary paths.
+            root=(Path.home()/'.openclaw/media/inbound').resolve()
+            def attach(m):
+                try:
+                    path=Path(m[1]).expanduser().resolve()
+                    if path.parent==root and path.is_file() and path.stat().st_size<=8_000_000:
+                        return thumbnail(path.read_bytes()) or m[0]
+                except (OSError,RuntimeError): pass
+                return m[0]
+            parts.append(re.sub(r'\[media attached(?: \d+/\d+)?: ([^\n\]]+?) \(image/(?:jpeg|png)\)[^\n\]]*\]',attach,text))
+        elif b.get('type')=='image':
+            src=b.get('source') or b
+            mime=src.get('mimeType') or src.get('media_type')
+            data=src.get('data','')
+            if mime=='image/png' and isinstance(data,str) and png_data('data:image/png;base64,'+data):
+                parts.append('![](data:image/png;base64,'+data+')'); continue
+            img=None
+            if isinstance(data,str) and len(data)<=10_666_668 and mime=='image/jpeg':
+                try: img=thumbnail(base64.b64decode(data,validate=True))
+                except (ValueError,binascii.Error): pass
+            parts.append(img or '[Image unavailable]')
+    return '\n'.join(parts)
 
 def graphics_packet(command):
     # Let tmux handle cursor positioning, but pass each graphics APC to Wink.
@@ -81,7 +122,7 @@ def main(s):
             for m in json.loads(out.stdout)['messages']:
                 if m.get('role') not in ('user','assistant'): continue
                 v=m.get('content',[])
-                t=v if isinstance(v,str) else '\n'.join((b.get('text','') if b.get('type')=='text' else '![](data:image/png;base64,'+b['data']+')') for b in v if isinstance(b,dict) and (b.get('type')=='text' or (b.get('type')=='image' and b.get('mimeType')=='image/png' and isinstance(b.get('data'),str))))
+                t=history_text(v)
                 if t.strip(): rows.append(('You' if m['role']=='user' else 'Old Charlie',t))
             history.put((r,rows))
         except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))]))
