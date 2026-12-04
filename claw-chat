@@ -67,7 +67,7 @@ def gateway_thumbnail(session, artifact):
     if obj.get('encoding')!='base64' or not 0<len(data)<=2000000: raise ValueError('No preview bytes')
     return thumbnail(base64.b64decode(data,validate=True))
 
-def history_text(content,session=None):
+def history_text(content,session=None,refs=None):
     parts=[]
     blocks=[{'type':'text','text':content}] if isinstance(content,str) else content or []
     for b in blocks:
@@ -95,6 +95,10 @@ def history_text(content,session=None):
                 try: img=thumbnail(base64.b64decode(data,validate=True))
                 except (ValueError,binascii.Error): pass
             if not img and session and isinstance(b.get('artifactId'),str):
+                if refs is not None:
+                    token='claw-preview:'+uuid.uuid4().hex
+                    refs[token]=(session,b['artifactId'])
+                    parts.append('![]('+token+')'); continue
                 try: img=gateway_thumbnail(session,b['artifactId'])
                 except (OSError,ValueError,subprocess.SubprocessError): pass
             parts.append(img or '[Image unavailable]')
@@ -166,7 +170,13 @@ def main(s):
         chats=[[] for _ in ids]
     drafts=['']*len(ids); tops=[None]*len(ids); busy=[False]*len(ids); room=0; sidebar=True
     fetched=set(); history=queue.Queue(); loading=set()
+    refs_by_room={}; ready_images={}; pending=set(); completed=queue.Queue()
+    def load_image(key):
+        try: data=png_data(IMAGE.fullmatch(gateway_thumbnail(*key))[1])
+        except Exception: data=None
+        completed.put((key,data))
     def fetch(r):
+        refs={}
         try:
             out=subprocess.run(['openclaw','gateway','call','chat.history','--params',json.dumps({'sessionKey':ids[r],'limit':80}),'--json'],capture_output=True,text=True,timeout=20)
             if out.returncode: raise ValueError(out.stderr[-300:] or 'Gateway unavailable')
@@ -174,10 +184,10 @@ def main(s):
             for m in json.loads(out.stdout)['messages']:
                 if m.get('role') not in ('user','assistant'): continue
                 v=m.get('content',[])
-                t=history_text(v,ids[r])
+                t=history_text(v,ids[r],refs)
                 if t.strip(): rows.append(('You' if m['role']=='user' else 'Old Charlie',t))
-            history.put((r,rows))
-        except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))]))
+            history.put((r,rows,refs))
+        except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))],{}))
     def active_keys(rows):
         return {r["key"] for r in rows if r.get("hasActiveRun", r.get("status")=="running") or r.get("activeRunIds")}
     running=active_keys(sessions) if args.live else set()
@@ -224,10 +234,11 @@ def main(s):
             last=row.get("lastAssistantMessage")
             incoming(r,last.get("text") if isinstance(last,dict) else last)
         if args.live and room not in fetched:
-            fetched.add(room); loading.add(room); chats[room]=[('Notice','Loading history…')]
+            fetched.add(room); loading.add(room)
+            if not chats[room]: chats[room]=[('Notice','Loading history…')]
             threading.Thread(target=fetch,args=(room,),daemon=True).start()
         while not history.empty():
-            r,messages=history.get_nowait(); chats[r]=messages; loading.discard(r)
+            r,messages,refs=history.get_nowait(); chats[r]=messages; refs_by_room[r]=refs; loading.discard(r); cachekey=None
         while not events.empty():
             r,chunk=events.get()
             if chunk is None:
@@ -259,6 +270,9 @@ def main(s):
                 limit=max(1,width*4//5-4)
                 images=[]
                 def extract(match):
+                    if match[1] in refs_by_room.get(room,{}):
+                        if graphics: images.append(refs_by_room[room][match[1]])
+                        return "[Image]"
                     data=png_data(match[1]) if graphics else None
                     if data:
                         images.append(data); return '[Image]'
@@ -288,7 +302,20 @@ def main(s):
         put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat ',c.A_REVERSE)
         put(h-1,44,'^T new · Enter send · Tab chat · ^N newline · PgUp/Dn',c.A_DIM)
         s.move(*caret); s.refresh()
-        placements=[(4+y-top,x+dx,cw,rh,d) for y,dx,cw,rh,d in anchors if top<=y and y+rh<=top+visible]
+        while not completed.empty():
+            key,data=completed.get_nowait(); pending.discard(key); ready_images[key]=data
+            if len(ready_images)>40: ready_images.pop(next(iter(ready_images)))
+        placements=[]
+        for y,dx,cw,rh,d in anchors:
+            if not top<=y or y+rh>top+visible: continue
+            if isinstance(d,tuple):
+                if d not in ready_images and d not in pending and len(pending)<2:
+                    pending.add(d); threading.Thread(target=load_image,args=(d,),daemon=True).start()
+                if not ready_images.get(d):
+                    put(4+y-top,x+dx,'Loading image…' if d not in ready_images else 'Image unavailable',c.A_DIM)
+                    s.move(*caret); s.refresh(); continue
+                d=ready_images[d]
+            placements.append((4+y-top,x+dx,cw,rh,d))
         if placements!=painted:
             draw_images(placements,painted); painted=placements
         try: k=s.get_wch()
