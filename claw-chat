@@ -5,6 +5,7 @@ import re, base64, sys, tempfile, binascii
 from pathlib import Path
 from textwrap import wrap
 from chat_markup import formatted_lines
+import model_picker as models
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--live', action='store_true', help='send submitted messages to OpenClaw')
@@ -155,7 +156,7 @@ def reply(room, sid, prompt):
     except Exception as e: events.put((room,'Error: '+str(e)))
     finally: events.put((room,None))
 
-COMMAND_HELP='/btw <question> (or /side) · /stop · /status · /new · /help or /commands'
+COMMAND_HELP='/btw <question> (or /side) · /stop · /status · /model · /new · /help or /commands'
 def slash_rpc(cmd, sid, question):
     method,params=('chat.abort',{'sessionKey':sid}) if cmd=='/stop' else ('sessions.companion.ask',{'sessionKey':sid,'question':question})
     out=subprocess.run(['openclaw','gateway','call',method,'--params',json.dumps(params),'--timeout','120000','--json'],capture_output=True,text=True,timeout=125)
@@ -323,6 +324,9 @@ def main(s):
                 for n,j in enumerate(order[start:start+cap]): put(5+n,1,(' ● ' if j in unread else ' ▸ ' if j==room else '   ')+names[j][:side-5],c.A_REVERSE if room==j else 0)
             for y in range(2,h-1): put(y,side-1,'│',c.A_DIM)
         put(2,x,names[room],c.A_BOLD)
+        current=models.current_model(meta.get(ids[room],{}))
+        if not args.live and current=='unknown': current=models.DEMO_MODELS[0]
+        if room!=empty: put(3,x,'Model: '+current,c.color_pair(1))
         while not titles.empty():
             r,title=titles.get_nowait()
             if title: names[r]=title
@@ -418,6 +422,24 @@ def main(s):
             if cmd=='/new' and not arg: k='\x14'
             else:
                 if cmd in ('/','/help','/commands'): msg=COMMAND_HELP
+                elif cmd=='/model':
+                    if arg: msg='Usage: /model'
+                    elif room==empty: msg='Select a session first.'
+                    else:
+                        try:
+                            if painted: draw_images([],painted); painted=[]
+                            put(h-5,x,'Loading models…',c.A_BOLD); s.refresh()
+                            sid=ids[room]
+                            options=models.available_models(sid) if args.live else models.DEMO_MODELS
+                            selected=models.choose(s,options,current)
+                            if selected is None or selected==current: continue
+                            if args.live:
+                                put(h-5,x,'Changing model…',c.A_BOLD); s.refresh()
+                                models.rpc('sessions.patch',{'key':sid,'model':selected})
+                            else: meta[sid]['model']=selected
+                            msg='Selected '+selected+(' · awaiting session refresh' if args.live else '')
+                        except (ValueError,KeyError,OSError,subprocess.SubprocessError,c.error) as e:
+                            msg='Model picker: '+str(e)
                 elif cmd=='/status': msg=names[room]+' · '+('Thinking' if busy[room] or ids[room] in running else 'Idle')
                 elif cmd not in ('/btw','/side','/stop'): msg='Unsupported command. '+COMMAND_HELP
                 elif room==empty or not args.live: msg='Select a live session first.'
