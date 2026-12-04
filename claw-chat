@@ -161,13 +161,29 @@ def main(s):
     names=['Workbench','Scratchpad']; ids=[str(uuid.uuid4()) for _ in names]
     chats=[[('Old Charlie','Write a message below, or switch chats.' if args.live else 'Offline playground. Send a message to try streaming, or view the inline image.\n![wave]('+SAMPLE+')')] for _ in names]
     if args.live:
-        proc = subprocess.run(['openclaw','gateway','call','sessions.list','--params',json.dumps({'includeLastMessage':True,'includeDerivedTitles':True,'limit':1000}),'--json'],capture_output=True,text=True,timeout=30)
+        proc = subprocess.run(['openclaw','gateway','call','sessions.list','--params',json.dumps({'activeOnly':True,'sortBy':'activity','excludeCron':True,'excludeSubagents':True,'includeLastMessage':True,'includeDerivedTitles':True,'limit':1000}),'--json'],capture_output=True,text=True,timeout=30)
         if proc.returncode: raise SystemExit('Cannot load OpenClaw sessions: '+proc.stderr[-400:])
         sessions=sorted((r for r in json.loads(proc.stdout)['sessions'] if r.get('key') and r.get('visibility')!='hidden'),key=lambda r:r.get('updatedAt') or 0,reverse=True)
-        if not sessions: raise SystemExit('No existing sessions found. Use --demo for the offline playground.')
         ids=[r['key'] for r in sessions]
         names=[r.get('label') or r.get('title') or r.get('displayName') or r.get('derivedTitle') or 'Untitled '+r['key'][-8:] for r in sessions]
         chats=[[] for _ in ids]
+    def owner(row):
+        key=row['key'].split(':')
+        return row.get('agentId') or (key[1] if len(key)>2 and key[0]=='agent' else 'main')
+    def stamp(row):
+        return max(row.get('updatedAt') or 0,row.get('lastInteractionAt') or 0)
+    meta={r['key']:r for r in sessions} if args.live else {k:{'key':k} for k in ids}
+    agents={'main':'Old Charlie'}
+    if args.live:
+        try:
+            result=subprocess.run(['openclaw','gateway','call','agents.list','--json'],capture_output=True,text=True,timeout=10,check=True)
+            for ag in json.loads(result.stdout)['agents']:
+                agents[ag['id']]=(ag.get('identity') or {}).get('name') or ag.get('name') or agents.get(ag['id'],ag['id'])
+        except (ValueError,KeyError,OSError,subprocess.SubprocessError): pass
+    for r in meta.values(): agents.setdefault(owner(r),owner(r))
+    agent='main'; picker=False; start=0; agentstart=0; newkeys=set()
+    # Permanent empty view; stable room indexes keep background events correctly routed.
+    empty=len(ids); ids.append(''); names.append('No active chats · Ctrl+T to start'); chats.append([])
     drafts=['']*len(ids); tops=[None]*len(ids); busy=[False]*len(ids); room=0; sidebar=True
     fetched=set(); history=queue.Queue(); loading=set()
     refs_by_room={}; ready_images={}; pending=set(); completed=queue.Queue()
@@ -211,7 +227,7 @@ def main(s):
                 try:
                     out=subprocess.run(proc.args,capture_output=True,text=True,timeout=30,check=True)
                     snapshot=json.loads(out.stdout)['sessions']
-                    activity.put(active_keys(snapshot))
+                    activity.put(snapshot)
                     for row in snapshot:
                         key=row.get('key'); last=row.get('lastAssistantMessage')
                         if not key or row.get('visibility')=='hidden': continue
@@ -223,7 +239,16 @@ def main(s):
     graphics=bool(os.getenv("TMUX") or os.getenv("TERM_PROGRAM","").lower()=="wink" or os.getenv("KITTY_WINDOW_ID") or os.getenv("TERM")=="xterm-kitty")
     cachekey=None
     while True:
-        while not activity.empty(): running=activity.get_nowait()
+        while not activity.empty():
+            snap=activity.get_nowait(); running=active_keys(snap)
+            meta={r['key']:r for r in snap if r.get('key') and r.get('visibility')!='hidden'}
+            for key,row in meta.items():
+                agents.setdefault(owner(row),owner(row))
+                label=row.get('label') or row.get('title') or row.get('derivedTitle') or row.get('displayName')
+                if key not in ids:
+                    ids.append(key); names.append(label or 'Untitled'); chats.append([]); drafts.append(''); tops.append(None); busy.append(False)
+                elif label: names[ids.index(key)]=label
+
         while not updates.empty():
             row=updates.get_nowait(); key=row['key']
             if key not in ids:
@@ -233,7 +258,9 @@ def main(s):
             if not busy[r]: fetched.discard(r)
             last=row.get("lastAssistantMessage")
             incoming(r,last.get("text") if isinstance(last,dict) else last)
-        if args.live and room not in fetched:
+        order=sorted((j for j,k in enumerate(ids) if k in meta and owner(meta[k])==agent),key=lambda j:stamp(meta[ids[j]]),reverse=True)
+        if room not in order: room=order[0] if order else empty
+        if args.live and room!=empty and room not in fetched:
             fetched.add(room); loading.add(room)
             if not chats[room]: chats[room]=[('Notice','Loading history…')]
             threading.Thread(target=fetch,args=(room,),daemon=True).start()
@@ -251,12 +278,17 @@ def main(s):
                 try: s.addnstr(y,x,t,max(0,w-x-1),a)
                 except c.error: pass
         side=min(40,w//3) if sidebar and w>=68 else 0; x=side+2; width=max(1,w-x-3)
-        put(0,1,'◈  Old Charlie',c.A_BOLD|c.color_pair(1))
+        put(0,1,'Agent: '+agents[agent]+' ▾',c.A_BOLD|c.color_pair(1))
         put(0,max(16,w-18),'LIVE AGENT' if args.live else 'OFFLINE DEMO',c.color_pair(3))
         if side:
-            put(3,1,'CONVERSATIONS'+(f' ({len(unread)} unread)' if unread else ''),c.A_DIM)
-            cap=max(1,h-7); start=(room//cap)*cap
-            for j in range(start,min(len(names),start+cap)): put(5+j-start,1,(' ● ' if j in unread else ' ▸ ' if room==j else '   ')+names[j][:side-5],c.A_REVERSE if room==j else 0)
+            put(3,1,'CONVERSATIONS'+(f' ({len(unread.intersection(order))} unread)' if unread.intersection(order) else ''),c.A_DIM)
+            cap=max(1,h-7); start=min(start,max(0,len(order)-cap))
+            anames=list(agents); agentstart=min(agentstart,max(0,len(anames)-cap))
+            if picker:
+                put(3,1,'SELECT AGENT',c.A_BOLD)
+                for n,aid in enumerate(anames[agentstart:agentstart+cap]): put(5+n,1,agents[aid][:side-3],c.A_REVERSE if aid==agent else 0)
+            else:
+                for n,j in enumerate(order[start:start+cap]): put(5+n,1,(' ● ' if j in unread else ' ▸ ' if j==room else '   ')+names[j][:side-5],c.A_REVERSE if room==j else 0)
             for y in range(2,h-1): put(y,side-1,'│',c.A_DIM)
         put(2,x,names[room],c.A_BOLD)
         signature=(room,width,h,len(chats[room]),chats[room][-1] if chats[room] else None)
@@ -265,6 +297,7 @@ def main(s):
             anchors=[]
             rows=[]
             for who,msg in chats[room]:
+                if who=='Old Charlie': who=agents[agent]
                 mine=who=='You'
                 color=c.color_pair(2 if mine else 1)
                 limit=max(1,width*4//5-4)
@@ -300,7 +333,7 @@ def main(s):
         for j,line in enumerate(draftlines[-2:]): put(h-4+j,x,line)
         caret=s.getyx() if draftlines[-1] else (max(0,h-4+min(1,len(draftlines)-1)),min(x,w-1))
         put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat ',c.A_REVERSE)
-        put(h-1,44,'^T new · Enter send · Tab chat · ^N newline · PgUp/Dn',c.A_DIM)
+        put(h-1,44,'^G agent · ^T new · Tab chat · ^N newline · PgUp/Dn',c.A_DIM)
         s.move(*caret); s.refresh()
         while not completed.empty():
             key,data=completed.get_nowait(); pending.discard(key); ready_images[key]=data
@@ -324,28 +357,41 @@ def main(s):
         if k==c.KEY_MOUSE:
             try: _,mx,my,_,b=c.getmouse()
             except c.error: continue
+            wheel=-1 if b & getattr(c,'BUTTON4_PRESSED',0) else 1 if b & getattr(c,'BUTTON5_PRESSED',0) else 0
+            if wheel and side and mx<side:
+                if picker: agentstart=max(0,min(max(0,len(anames)-cap),agentstart+wheel*3))
+                else: start=max(0,min(max(0,len(order)-cap),start+wheel*3))
+                continue
             if b & getattr(c,'BUTTON4_PRESSED',0): k=c.KEY_PPAGE
             elif b & getattr(c,'BUTTON5_PRESSED',0): k=c.KEY_NPAGE
             elif not b & (c.BUTTON1_CLICKED|c.BUTTON1_RELEASED): continue
             elif my==h-1 and 32<=mx<42: k='\x14'
             elif my==h-1 and mx<30: k='\n' if mx<6 else '\t' if mx<14 else '\x10' if mx<24 else '\x18'
-            elif side and mx<side and 5<=my<5+min(cap,len(names)-start): room=start+my-5; unread.discard(room); continue
+            elif side and mx<side and my in (0,3): picker=not picker; continue
+            elif side and mx<side and picker and 5<=my<5+min(cap,len(anames)-agentstart):
+                agent=anames[agentstart+my-5]; picker=False; start=0; continue
+            elif side and mx<side and not picker and 5<=my<5+min(cap,len(order)-start): room=order[start+my-5]; unread.discard(room); continue
             else: continue
         if k=='\x18':
             if painted: draw_images([],painted)
             break
-        if k in ('\t',c.KEY_DOWN): room=(room+1)%len(names); unread.discard(room)
-        elif k in (c.KEY_BTAB,c.KEY_UP): room=(room-1)%len(names); unread.discard(room)
+        if k=='\x07':
+            choices=list(agents); agent=choices[(choices.index(agent)+1)%len(choices)]; start=0; picker=False
+        elif order and k in ('\t',c.KEY_DOWN,c.KEY_BTAB,c.KEY_UP):
+            n=(order.index(room)+(1 if k in ('\t',c.KEY_DOWN) else -1))%len(order)
+            room=order[n]; unread.discard(room)
+            if side and not start<=n<start+cap: start=n
         elif k=='\x14':
             sid=str(uuid.uuid4())
             if args.live:
                 put(h-5,x,'Creating chat…',c.A_BOLD); s.refresh()
                 try:
-                    out=subprocess.run(['openclaw','gateway','call','sessions.create','--params','{"agentId":"main"}','--json'],capture_output=True,text=True,timeout=30)
+                    out=subprocess.run(['openclaw','gateway','call','sessions.create','--params',json.dumps({'agentId':agent}),'--json'],capture_output=True,text=True,timeout=30)
                     if out.returncode: raise ValueError(out.stderr[-300:] or 'Gateway unavailable')
                     sid=json.loads(out.stdout)['key']
                 except Exception as e:
                     chats[room].append(('Notice','Could not create chat: '+str(e))); continue
+            meta[sid]={'key':sid,'agentId':agent,'updatedAt':int(time.time()*1000)}; newkeys.add(sid); start=0
             room=len(ids); ids.append(sid); names.append('New chat'); chats.append([])
             drafts.append(''); tops.append(None); busy.append(False); fetched.add(room)
         elif k=='\x02': sidebar=not sidebar
@@ -361,7 +407,15 @@ def main(s):
             else: c.beep()
         elif k in ('\n','\r',c.KEY_ENTER):
             prompt=drafts[room].strip()
-            if prompt and not busy[room] and room not in loading:
+            if prompt and room!=empty and not busy[room] and room not in loading:
+                if ids[room] in newkeys:
+                    title=' '.join(prompt.split())[:32]
+                    if args.live:
+                        try:
+                            subprocess.run(['openclaw','gateway','call','sessions.patch','--params',json.dumps({'key':ids[room],'label':title}),'--json'],capture_output=True,check=True,timeout=8)
+                        except (OSError,subprocess.SubprocessError): chats[room].append(('Notice','Could not save chat title to gateway.'))
+                    names[room]=title; newkeys.discard(ids[room])
+                meta[ids[room]]['lastInteractionAt']=int(time.time()*1000); start=0
                 chats[room].extend([('You',prompt),('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
                 threading.Thread(target=reply,args=(room,ids[room],prompt),daemon=True).start()
         elif k in (c.KEY_BACKSPACE,'\x7f','\b'): drafts[room]=drafts[room][:-1]
