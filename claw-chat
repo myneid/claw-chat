@@ -207,7 +207,7 @@ def main(s):
     agent='main'; picker=False; start=0; agentstart=0; newkeys=set()
     # Permanent empty view; stable room indexes keep background events correctly routed.
     empty=len(ids); ids.append(''); names.append('No active chats · Ctrl+T to start'); chats.append([])
-    drafts=['']*len(ids); tops=[None]*len(ids); busy=[False]*len(ids); room=0; sidebar=True
+    positions={}; drafts=['']*len(ids); tops=[None]*len(ids); busy=[False]*len(ids); room=0; sidebar=True
     fetched=set(); history=queue.Queue(); loading=set()
     refs_by_room={}; ready_images={}; pending=set(); completed=queue.Queue()
     def load_image(key):
@@ -373,8 +373,16 @@ def main(s):
         put(h-6,x,'─'*width,c.A_DIM)
         put(h-5,x,'Thinking…' if busy[room] or ids[room] in running else 'MESSAGE',c.color_pair(3))
         draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
-        for j,line in enumerate(draftlines[-2:]): put(h-4+j,x,line)
-        caret=s.getyx() if draftlines[-1] else (max(0,h-4+min(1,len(draftlines)-1)),min(x,w-1))
+        pos=min(positions.get(room,len(drafts[room])),len(drafts[room]))
+        before=drafts[room][:pos].split('\n')
+        row=sum(max(1,(len(t)+width-1)//width) for t in before[:-1])
+        n=len(before[-1]); col=n%width
+        row+=n//width
+        if n and not col and drafts[room][pos:pos+1] in ('','\n'):
+            row-=1; col=width
+        first=max(0,row-1)
+        for j,line in enumerate(draftlines[first:first+2]): put(h-4+j,x,line)
+        caret=(max(0,h-4+row-first),min(w-1,x+col))
         put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat ',c.A_REVERSE)
         put(h-1,44,'^G agent · ^T new · Tab chat · ^N newline · PgUp/Dn',c.A_DIM)
         s.move(*caret); s.refresh()
@@ -492,9 +500,16 @@ def main(s):
                 meta[ids[room]]['lastInteractionAt']=int(time.time()*1000); start=0
                 chats[room].extend([('You',prompt),('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
                 threading.Thread(target=reply,args=(room,ids[room],prompt),daemon=True).start()
-        elif k in (c.KEY_BACKSPACE,'\x7f','\b'): drafts[room]=drafts[room][:-1]
-        elif k=='\x0e': drafts[room]+='\n'
-        elif isinstance(k,str) and k.isprintable(): drafts[room]+=k
+        elif k==c.KEY_LEFT: positions[room]=max(0,pos-1)
+        elif k==c.KEY_RIGHT: positions[room]=min(len(drafts[room]),pos+1)
+        elif k in (c.KEY_BACKSPACE,'\x7f','\b'):
+            if pos:
+                drafts[room]=drafts[room][:pos-1]+drafts[room][pos:]
+                positions[room]=pos-1
+        elif k=='\x0e' or isinstance(k,str) and k.isprintable():
+            char='\n' if k=='\x0e' else k
+            drafts[room]=drafts[room][:pos]+char+drafts[room][pos:]
+            positions[room]=pos+1
 
 if __name__=='__main__':
     def run(s):
