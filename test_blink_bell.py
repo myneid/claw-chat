@@ -1,10 +1,48 @@
-import runpy
+import runpy, os, base64
 import subprocess
 import unittest
 from unittest.mock import patch
 
 
 class BlinkBellTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {'TERM_PROGRAM':'test','TMUX':'','KITTY_WINDOW_ID':''})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_previews(self):
+        with patch('sys.argv',['claw-chat']), patch.dict(os.environ,TERM_PROGRAM='Wink'):
+            chat=runpy.run_path('claw-chat')
+            with patch('sys.stdout') as out:
+                chat['alert_reply']('💻'*55,'Hello\n\x1b\a'+('é'*200))
+            packet=out.write.call_args.args[0]
+            self.assertTrue(packet.startswith('\x1b]7501;state=done:app=ClawChat:id=clawchat:'))
+            self.assertTrue(packet.endswith('\x1b\\'))
+            title,msg=packet[:-2].split('title=')[1].split(':msg=')
+            self.assertLessEqual(len(base64.b64decode(title)),192)
+            message=base64.b64decode(msg).decode()
+            self.assertEqual(len(message),120)
+            self.assertTrue(message.startswith('Hello é'))
+            self.assertTrue(message.endswith('…'))
+
+    def test_private_in_wink(self):
+        with patch.dict(os.environ,TERM_PROGRAM='Wink'):
+            run,out=self.alert('--private-alerts')
+            out.write.assert_called_once_with('\a')
+            run.assert_not_called()
+
+    def test_tmux(self):
+        with patch('sys.argv',['claw-chat']), patch.dict(os.environ,TERM_PROGRAM='Wink',TMUX='yes',TMUX_PANE='%7'):
+            chat=runpy.run_path('claw-chat')
+            with patch('subprocess.check_output',return_value='42 all 0 0 1'),patch('sys.stdout') as out:
+                chat['alert_reply']('title','message')
+                packet=out.write.call_args.args[0]
+                self.assertTrue(packet.startswith('\x1bPtmux;\x1b\x1b]7501;'))
+                self.assertIn('id=clawchat/42/7:',packet)
+            with patch('subprocess.check_output',return_value='42 on 0 0 1'),patch('sys.stdout') as out:
+                chat['alert_reply']('title','message')
+                out.write.assert_called_once_with('\a')
+
     def alert(self, *flags, failure=None):
         with patch('sys.argv', ['claw-chat', *flags]):
             chat = runpy.run_path('claw-chat')

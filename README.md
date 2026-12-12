@@ -34,4 +34,6 @@ Use the gateway WebSocket address, not the browser chat page. Do not commit priv
 
 Run `clawchat --blink-bell` with Blink Bell's configured `ring` on PATH to replace local alerts with a generic “Claw Chat: New reply” push for each detected reply across visible sessions, even while tmux is attached. No chat names or reply text are passed to ring. A failed command falls back to the terminal bell. Use only one instance with this option to avoid duplicate alerts. Demo mode never sends pushes; `--quiet` disables all alerts.
 
-By default, Claw Chat emits a standard terminal bell (BEL) for each reply. On macOS, your terminal (for example, Wink) handles notifications. Claw Chat does not send chat text to Notification Center. Use `--quiet` to disable alerts.
+In Wink, ClawChat sends the conversation title and up to 120 characters of each reply via OSC 7501. Previews may appear on the lock screen and travel to other attached tmux clients. Use --private-alerts for plain BEL without text, or --quiet for silence. Other terminals fall back to BEL.
+
+In tmux, passthrough must be enabled. With allow-passthrough on, hidden windows fall back to BEL. To opt into previews while hidden, run "tmux set-option -p allow-passthrough all" inside the intended pane (tmux 3.4+). This allows terminal controls from hidden programs in that pane. In a supporting Wink release, clicking a preview can select the originating pane on the local default tmux server. Clients sharing the same session see the switch too.
