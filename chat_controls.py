@@ -1,0 +1,101 @@
+"""Terminal clipboard, bracketed paste, and public progress messages."""
+import base64
+import curses
+import os
+import shutil
+import subprocess
+import sys
+
+
+def clipboard(write=None):
+    name = ('pbpaste' if write is None else 'pbcopy')
+    if sys.platform != 'darwin':
+        if os.getenv('WAYLAND_DISPLAY'):
+            name = 'wl-paste' if write is None else 'wl-copy'
+        else:
+            name = 'xclip'
+    if not shutil.which(name):
+        raise OSError('Clipboard unavailable')
+    cmd = [name]
+    if name == 'xclip':
+        cmd += ['-selection', 'clipboard', '-o' if write is None else '-i']
+    elif name == 'wl-paste':
+        cmd.append('--no-newline')
+    return subprocess.run(cmd, input=write, text=True, check=True, timeout=2,
+                          stdout=subprocess.PIPE if write is None else subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).stdout
+
+
+def copy(text, packet):
+    ok = False
+    try:
+        clipboard(text)
+        ok = True
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        pass
+    if not ok or os.getenv('SSH_TTY') or os.getenv('TMUX'):
+        data = base64.b64encode(text.encode()).decode()
+        if len(data) <= 100000:
+            sys.stdout.write(packet('\033]52;c;' + data + '\a'))
+            sys.stdout.flush()
+    return ok
+
+
+def clean(text):
+    text = text.replace('\r\n', '\n').replace('\r', '\n').expandtabs(4)
+    return ''.join(ch for ch in text if ch == '\n' or ch.isprintable())
+
+
+def paste_after_escape(screen):
+    # ncurses returns the leading ESC separately for an unknown CSI sequence.
+    prefix = []
+    screen.timeout(50)
+    try:
+        for expected in '[200~':
+            try:
+                ch = screen.get_wch()
+            except curses.error:
+                ch = None
+            if ch is not None:
+                prefix.append(ch)
+            if ch != expected:
+                for key in reversed(prefix):
+                    curses.unget_wch(key)
+                return None
+        screen.keypad(False)
+        screen.timeout(3000)
+        chars = []
+        while True:
+            try:
+                ch = screen.get_wch()
+            except curses.error:
+                return ''
+            if isinstance(ch, str):
+                chars.append(ch)
+                if ch == '~' and ''.join(chars[-6:]) == '\033[201~':
+                    return clean(''.join(chars[:-6]))
+    finally:
+        screen.keypad(True)
+        screen.timeout(65)
+
+
+def commentary(message):
+    fallback = message.get('openclawStreamFallback') or {}
+    return (message.get('role') == 'assistant' and message.get('display') is not False
+            and (message.get('phase') == 'commentary' or fallback.get('source') == 'segment'))
+
+
+def latest_progress(messages, since):
+    for message in reversed(messages):
+        if message.get('role') == 'user':
+            break
+        if not commentary(message) or (message.get('timestamp') or 0) < since:
+            continue
+        content = message.get('content') or []
+        if isinstance(content, str):
+            return clean(content)
+        text = '\n'.join(b['text'] for b in content if isinstance(b, dict)
+                         and b.get('type') == 'text' and isinstance(b.get('text'), str))
+        if text.strip():
+            return clean(text)
+    return ''
