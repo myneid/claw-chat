@@ -14,9 +14,18 @@ class BlinkBellTests(unittest.TestCase):
             return run, out
 
     @patch('sys.platform', 'darwin')
-    def test_default_mac_preview(self):
-        run, _ = self.alert()
-        self.assertEqual(run.call_args.args[0][-2:], ['secret name', 'secret answer'])
+    def test_default_mac_bell(self):
+        run, out = self.alert()
+        run.assert_not_called()
+        out.write.assert_called_once_with('\a')
+
+    def test_every_bell(self):
+        with patch('sys.argv',['claw-chat']):
+            chat=runpy.run_path('claw-chat')
+        with patch('subprocess.run') as run:
+            self.assertEqual(chat['bell_output'](b'ab\a\ac\a',chat['mac_alert']),b'abc')
+            self.assertEqual(run.call_count,3)
+            self.assertEqual(run.call_args.args[0][0],'/usr/bin/osascript')
 
     def test_generic(self):
         run, out = self.alert('--blink-bell', '--private-alerts')

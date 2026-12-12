@@ -10,8 +10,8 @@ import model_picker as models
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--live', action='store_true', help='send submitted messages to OpenClaw')
 parser.add_argument('--demo', action='store_true', help='use offline sample chats')
-parser.add_argument('--quiet',action='store_true',help='disable incoming reply alerts')
-parser.add_argument('--private-alerts',action='store_true',help='ring without showing chat names or reply text')
+parser.add_argument('--quiet',action='store_true',help='disable alerts')
+parser.add_argument('--private-alerts',action='store_true',help='compatibility option; alerts are generic')
 parser.add_argument('--blink-bell',action='store_true',help='send generic live reply alerts through Blink Bell instead of local notifications')
 args = parser.parse_args()
 args.live = not args.demo
@@ -124,10 +124,59 @@ def draw_images(items,old):
             out.append(graphics_packet(f'\033_G{header}m={int(j+4096<len(data))};{data[j:j+4096]}\033\\'))
     sys.stdout.write(''.join(out)+'\0338'); sys.stdout.flush()
 
-def preview_text(value,limit):
-    if not isinstance(value,str): return ''
-    value=' '.join(''.join(ch if ch.isprintable() else ' ' for ch in value).split())
-    return value if len(value)<=limit else value[:limit-1]+'…'
+def mac_alert():
+    try:
+        subprocess.run(['/usr/bin/osascript','-e',
+                        'display notification "Terminal bell" with title "Claw Chat" sound name "Glass"'],
+                       stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=6)
+    except (OSError,subprocess.SubprocessError):
+        # Parent stdout is outside the monitored PTY: no feedback loop.
+        os.write(1,b'\a')
+
+def bell_output(data,notify):
+    for _ in range(data.count(b'\a')):
+        notify()
+    return data.replace(b'\a',b'')
+
+def mac_terminal():
+    # Monitor actual terminal bytes, including curses and direct fd writes.
+    import fcntl, pty, signal, termios
+    def size():
+        return fcntl.ioctl(0,termios.TIOCGWINSZ,b'\0'*8)
+    initial=os.environ.pop('_CLAW_CHAT_PTY_SIZE',None)
+    if initial:
+        fcntl.ioctl(0,termios.TIOCSWINSZ,bytes.fromhex(initial))
+        return
+    master=None
+    pending=queue.Queue()
+    def worker():
+        while pending.get() is not None:
+            mac_alert()
+    thread=threading.Thread(target=worker)
+    def resize(*_):
+        if master is not None:
+            fcntl.ioctl(master,termios.TIOCSWINSZ,size())
+    def read(fd):
+        nonlocal master
+        if master is None:
+            master=fd
+            resize()
+            thread.start()
+        data=os.read(fd,4096)
+        if not data:
+            return b''
+        # pty.spawn treats empty output as EOF. A terminal NUL is a no-op
+        # and lets the relay resume reading keyboard input after a lone bell.
+        return bell_output(data,lambda: None if args.quiet else pending.put(True)) or b'\0'
+    os.environ['_CLAW_CHAT_PTY_SIZE']=size().hex()
+    old=signal.signal(signal.SIGWINCH,resize)
+    try:
+        status=pty.spawn([sys.executable,*sys.argv],master_read=read)
+    finally:
+        signal.signal(signal.SIGWINCH,old)
+        os.environ.pop('_CLAW_CHAT_PTY_SIZE',None)
+        pending.put(None)
+    raise SystemExit(os.waitstatus_to_exitcode(status))
 
 def blink_reply():
     try:
@@ -142,24 +191,10 @@ def alert_reply(name,text):
     if args.live and args.blink_bell:
         threading.Thread(target=blink_reply,daemon=True).start()
         return
-    if sys.platform=='darwin' and not args.private_alerts:
-        threading.Thread(target=notify_reply,args=(name,text),daemon=True).start()
-        return
     sys.stdout.write('\a')
-    if os.getenv('KITTY_WINDOW_ID'):
+    if sys.platform!='darwin' and os.getenv('KITTY_WINDOW_ID'):
         sys.stdout.write('\033]99;o=unfocused;Claw Chat: new reply\033\\')
     sys.stdout.flush()
-
-def notify_reply(name,text):
-    # Pass user-controlled text as arguments, never executable AppleScript.
-    script=('on run argv\n'
-            'display notification (item 2 of argv) with title "Claw Chat" '
-            'subtitle (item 1 of argv) sound name "Glass"\nend run')
-    try:
-        subprocess.run(['/usr/bin/osascript','-e',script,'--',preview_text(name,60) or 'Conversation',
-                        preview_text(text,120) or 'New reply'],capture_output=True,check=True,timeout=6)
-    except (OSError,subprocess.SubprocessError):
-        sys.stdout.write('\a'); sys.stdout.flush()
 
 def reply(room, sid, prompt):
     try:
@@ -504,7 +539,7 @@ def main(s):
                 s.erase(); put(0,1,'Graphics preview · press any key to return'); s.refresh()
                 subprocess.run([kitten,'icat','--place',f'{max(1,w-4)}x{max(1,h-4)}@2x2','--transfer-mode','stream',str(Path(__file__).resolve().with_name('preview.png'))])
                 s.timeout(-1); s.get_wch(); subprocess.run([kitten,'icat','--clear']); s.timeout(65); s.clear()
-            else: c.beep()
+            elif not args.quiet: sys.stdout.write('\a'); sys.stdout.flush()
         elif k in ('\n','\r',c.KEY_ENTER):
             prompt=drafts[room].strip()
             if prompt and room!=empty and not busy[room] and room not in loading:
@@ -527,6 +562,8 @@ def main(s):
             positions[room]=pos+1
 
 if __name__=='__main__':
+    if sys.platform=='darwin' and sys.stdin.isatty() and sys.stdout.isatty():
+        mac_terminal()
     def run(s):
         try:
             c.curs_set(1)
