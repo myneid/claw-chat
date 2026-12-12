@@ -11,7 +11,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--live', action='store_true', help='send submitted messages to OpenClaw')
 parser.add_argument('--demo', action='store_true', help='use offline sample chats')
 parser.add_argument('--quiet',action='store_true',help='disable alerts')
-parser.add_argument('--private-alerts',action='store_true',help='compatibility option; alerts are generic')
+parser.add_argument('--private-alerts',action='store_true',help='use a generic bell instead of a message preview')
 parser.add_argument('--blink-bell',action='store_true',help='send generic live reply alerts through Blink Bell instead of local notifications')
 args = parser.parse_args()
 args.live = not args.demo
@@ -107,8 +107,8 @@ def history_text(content,session=None,refs=None):
             parts.append(img or '[Image unavailable]')
     return '\n'.join(parts)
 
-def graphics_packet(command):
-    # Let tmux handle cursor positioning, but pass each graphics APC to Wink.
+def terminal_packet(command):
+    # Let tmux handle cursor positioning, but pass terminal control sequences to Wink.
     if os.getenv('TMUX'):
         return '\033Ptmux;'+command.replace('\033','\033\033')+'\033\\'
     return command
@@ -116,12 +116,12 @@ def graphics_packet(command):
 def draw_images(items,old):
     out=['\0337']
     for i in range(len(old)):
-        out.append(graphics_packet(f'\033_Ga=d,d=I,i={94000+i},q=2;\033\\'))
+        out.append(terminal_packet(f'\033_Ga=d,d=I,i={94000+i},q=2;\033\\'))
     for i,(y,x,cols,rows,data) in enumerate(items):
         out.append(f'\033[{y+1};{x+1}H')
         for j in range(0,len(data),4096):
             header=f'a=T,f=100,i={94000+i},c={cols},r={rows},C=1,q=2,' if not j else ''
-            out.append(graphics_packet(f'\033_G{header}m={int(j+4096<len(data))};{data[j:j+4096]}\033\\'))
+            out.append(terminal_packet(f'\033_G{header}m={int(j+4096<len(data))};{data[j:j+4096]}\033\\'))
     sys.stdout.write(''.join(out)+'\0338'); sys.stdout.flush()
 
 def blink_reply():
@@ -131,11 +131,70 @@ def blink_reply():
     except (OSError,subprocess.SubprocessError):
         sys.stdout.write('\a'); sys.stdout.flush()
 
-def alert_reply():
+def wink_target():
+    """Plain Wink, or a reachable pane with a local Wink tmux client."""
+    direct = os.getenv('TERM_PROGRAM','').lower() == 'wink'
+    if not os.getenv('TMUX'):
+        return 'clawchat' if direct else None
+    pane = os.getenv('TMUX_PANE','')
+    if not re.fullmatch(r'%[0-9]{1,10}', pane):
+        return None
+
+    def query(*cmd):
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=1).strip()
+
+    try:
+        server, mode, active, zoom, selected = query(
+            'tmux','display-message','-p','-t',pane,
+            '#{pid} #{allow-passthrough} #{window_active} #{window_zoomed_flag} #{pane_active}'
+        ).split()
+        visible = active == '1' and (zoom == '0' or selected == '1')
+        if mode != 'all' and not (mode == 'on' and visible):
+            return None
+        if not re.fullmatch(r'[0-9]{1,10}',server):
+            return None
+        if not direct:
+            if sys.platform != 'darwin':
+                return None
+            # tmux replaces TERM_PROGRAM. Check the attached clients' parents.
+            clients = query('tmux','list-clients','-t',pane,'-F','#{client_pid}').split()
+            if not clients or not all(c.isdecimal() for c in clients):
+                return None
+            parents = {}
+            for line in query('ps','-axo','pid=,ppid=,comm=').splitlines():
+                fields = line.split(None,2)
+                if len(fields)==3:
+                    parents[fields[0]] = fields[1:]
+            for client in clients:
+                for _ in range(6):
+                    client, command = parents.get(client, ('',''))
+                    if command.endswith('/Wink.app/Contents/MacOS/Wink'):
+                        return 'clawchat/'+server+'/'+pane[1:]
+            return None
+        return 'clawchat/'+server+'/'+pane[1:]
+    except (OSError,ValueError,subprocess.SubprocessError):
+        return None
+
+def preview_field(value, limit):
+    clean = ' '.join(value.split()) if isinstance(value,str) else ''
+    clean = ''.join(c for c in clean if c.isprintable())
+    if len(clean)>limit:
+        clean = clean[:limit-1]+'…'
+    return base64.b64encode(clean.encode('utf-8')).decode('ascii')
+
+def alert_reply(name='',text=''):
     if args.quiet:
         return
     if args.live and args.blink_bell:
         threading.Thread(target=blink_reply,daemon=True).start()
+        return
+    target = None if args.private_alerts else wink_target()
+    if target:
+        title = preview_field(name,48)
+        msg = preview_field(text,120) or preview_field('New reply',120)
+        seq = f'\033]7501;state=done:app=ClawChat:id={target}:title={title}:msg={msg}\033\\'
+        sys.stdout.write(terminal_packet(seq))
+        sys.stdout.flush()
         return
     sys.stdout.write('\a')
     if sys.platform!='darwin' and os.getenv('KITTY_WINDOW_ID'):
@@ -235,9 +294,9 @@ def main(s):
     running=active_keys(sessions) if args.live else set()
     activity=queue.Queue()
     unread=set(); updates=queue.Queue()
-    def incoming(r):
+    def incoming(r,text):
         unread.add(r)
-        alert_reply()
+        alert_reply(names[r],text)
     if args.live:
         def watch():
             previous={r['key']:r.get('lastAssistantMessage') for r in sessions}
@@ -285,7 +344,8 @@ def main(s):
                 chats.append([]); drafts.append(''); tops.append(None); busy.append(False)
             r=ids.index(key)
             if not busy[r]: fetched.discard(r)
-            incoming(r)
+            last=row.get("lastAssistantMessage")
+            incoming(r,last.get("text") if isinstance(last,dict) else last)
         order=sorted((j for j,k in enumerate(ids) if k in meta and owner(meta[k])==agent),key=lambda j:stamp(meta[ids[j]]),reverse=True)
         if room not in order: room=order[0] if order else empty
         if args.live and room!=empty and room not in fetched:
@@ -298,7 +358,7 @@ def main(s):
             r,chunk=events.get()
             if chunk is None:
                 busy[r]=False
-                if not args.live: incoming(r)
+                if not args.live: incoming(r,chats[r][-1][1])
             else: chats[r][-1]=('Old Charlie',chats[r][-1][1]+chunk)
         h,w=s.getmaxyx(); s.erase()
         def put(y,x,t,a=0):
