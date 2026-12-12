@@ -10,7 +10,7 @@ class BlinkBellTests(unittest.TestCase):
             chat = runpy.run_path('claw-chat')
         with patch('threading.Thread') as thread, patch('subprocess.run', side_effect=failure) as run, patch('sys.stdout') as out:
             thread.side_effect = lambda target, daemon, args=(): type('Worker', (), {'start': lambda self: target(*args)})()
-            chat['alert_reply']('secret name', 'secret answer')
+            chat['alert_reply']()
             return run, out
 
     @patch('sys.platform', 'darwin')
@@ -19,13 +19,16 @@ class BlinkBellTests(unittest.TestCase):
         run.assert_not_called()
         out.write.assert_called_once_with('\a')
 
-    def test_every_bell(self):
+    @patch('sys.platform', 'darwin')
+    def test_consecutive_replies(self):
         with patch('sys.argv',['claw-chat']):
             chat=runpy.run_path('claw-chat')
-        with patch('subprocess.run') as run:
-            self.assertEqual(chat['bell_output'](b'ab\a\ac\a',chat['mac_alert']),b'abc')
-            self.assertEqual(run.call_count,3)
-            self.assertEqual(run.call_args.args[0][0],'/usr/bin/osascript')
+        with patch('sys.stdout') as out, patch('subprocess.run') as run:
+            for _ in range(3):
+                chat['alert_reply']()
+            self.assertEqual([c.args for c in out.write.call_args_list], [('\a',)] * 3)
+            self.assertEqual(out.flush.call_count, 3)
+            run.assert_not_called()
 
     def test_generic(self):
         run, out = self.alert('--blink-bell', '--private-alerts')

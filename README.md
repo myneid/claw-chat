@@ -34,4 +34,4 @@ Use the gateway WebSocket address, not the browser chat page. Do not commit priv
 
 Run `clawchat --blink-bell` with Blink Bell's configured `ring` on PATH to replace local alerts with a generic “Claw Chat: New reply” push for each detected reply across visible sessions, even while tmux is attached. No chat names or reply text are passed to ring. A failed command falls back to the terminal bell. Use only one instance with this option to avoid duplicate alerts. Demo mode never sends pushes; `--quiet` disables all alerts.
 
-On interactive macOS terminals, each BEL byte emitted inside Claw Chat requests a generic native notification, including consecutive bells. No chat content is sent. Ctrl-G is keyboard input, not output. Use `--quiet` to disable alerts. Notification visibility (including on the lock screen) depends on macOS settings.
+By default, Claw Chat emits a standard terminal bell (BEL) for each reply. On macOS, your terminal (for example, Wink) handles notifications. Claw Chat does not send chat text to Notification Center. Use `--quiet` to disable alerts.

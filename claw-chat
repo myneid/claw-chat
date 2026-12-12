@@ -124,60 +124,6 @@ def draw_images(items,old):
             out.append(graphics_packet(f'\033_G{header}m={int(j+4096<len(data))};{data[j:j+4096]}\033\\'))
     sys.stdout.write(''.join(out)+'\0338'); sys.stdout.flush()
 
-def mac_alert():
-    try:
-        subprocess.run(['/usr/bin/osascript','-e',
-                        'display notification "Terminal bell" with title "Claw Chat" sound name "Glass"'],
-                       stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=6)
-    except (OSError,subprocess.SubprocessError):
-        # Parent stdout is outside the monitored PTY: no feedback loop.
-        os.write(1,b'\a')
-
-def bell_output(data,notify):
-    for _ in range(data.count(b'\a')):
-        notify()
-    return data.replace(b'\a',b'')
-
-def mac_terminal():
-    # Monitor actual terminal bytes, including curses and direct fd writes.
-    import fcntl, pty, signal, termios
-    def size():
-        return fcntl.ioctl(0,termios.TIOCGWINSZ,b'\0'*8)
-    initial=os.environ.pop('_CLAW_CHAT_PTY_SIZE',None)
-    if initial:
-        fcntl.ioctl(0,termios.TIOCSWINSZ,bytes.fromhex(initial))
-        return
-    master=None
-    pending=queue.Queue()
-    def worker():
-        while pending.get() is not None:
-            mac_alert()
-    thread=threading.Thread(target=worker)
-    def resize(*_):
-        if master is not None:
-            fcntl.ioctl(master,termios.TIOCSWINSZ,size())
-    def read(fd):
-        nonlocal master
-        if master is None:
-            master=fd
-            resize()
-            thread.start()
-        data=os.read(fd,4096)
-        if not data:
-            return b''
-        # pty.spawn treats empty output as EOF. A terminal NUL is a no-op
-        # and lets the relay resume reading keyboard input after a lone bell.
-        return bell_output(data,lambda: None if args.quiet else pending.put(True)) or b'\0'
-    os.environ['_CLAW_CHAT_PTY_SIZE']=size().hex()
-    old=signal.signal(signal.SIGWINCH,resize)
-    try:
-        status=pty.spawn([sys.executable,*sys.argv],master_read=read)
-    finally:
-        signal.signal(signal.SIGWINCH,old)
-        os.environ.pop('_CLAW_CHAT_PTY_SIZE',None)
-        pending.put(None)
-    raise SystemExit(os.waitstatus_to_exitcode(status))
-
 def blink_reply():
     try:
         subprocess.run(['ring','-title','Claw Chat','-state','attention','New reply'],
@@ -185,7 +131,7 @@ def blink_reply():
     except (OSError,subprocess.SubprocessError):
         sys.stdout.write('\a'); sys.stdout.flush()
 
-def alert_reply(name,text):
+def alert_reply():
     if args.quiet:
         return
     if args.live and args.blink_bell:
@@ -289,9 +235,9 @@ def main(s):
     running=active_keys(sessions) if args.live else set()
     activity=queue.Queue()
     unread=set(); updates=queue.Queue()
-    def incoming(r,text):
+    def incoming(r):
         unread.add(r)
-        alert_reply(names[r],text)
+        alert_reply()
     if args.live:
         def watch():
             previous={r['key']:r.get('lastAssistantMessage') for r in sessions}
@@ -339,8 +285,7 @@ def main(s):
                 chats.append([]); drafts.append(''); tops.append(None); busy.append(False)
             r=ids.index(key)
             if not busy[r]: fetched.discard(r)
-            last=row.get("lastAssistantMessage")
-            incoming(r,last.get("text") if isinstance(last,dict) else last)
+            incoming(r)
         order=sorted((j for j,k in enumerate(ids) if k in meta and owner(meta[k])==agent),key=lambda j:stamp(meta[ids[j]]),reverse=True)
         if room not in order: room=order[0] if order else empty
         if args.live and room!=empty and room not in fetched:
@@ -353,7 +298,7 @@ def main(s):
             r,chunk=events.get()
             if chunk is None:
                 busy[r]=False
-                if not args.live: incoming(r,chats[r][-1][1])
+                if not args.live: incoming(r)
             else: chats[r][-1]=('Old Charlie',chats[r][-1][1]+chunk)
         h,w=s.getmaxyx(); s.erase()
         def put(y,x,t,a=0):
@@ -562,8 +507,6 @@ def main(s):
             positions[room]=pos+1
 
 if __name__=='__main__':
-    if sys.platform=='darwin' and sys.stdin.isatty() and sys.stdout.isatty():
-        mac_terminal()
     def run(s):
         try:
             c.curs_set(1)
