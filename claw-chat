@@ -12,6 +12,7 @@ parser.add_argument('--live', action='store_true', help='send submitted messages
 parser.add_argument('--demo', action='store_true', help='use offline sample chats')
 parser.add_argument('--quiet',action='store_true',help='disable incoming reply alerts')
 parser.add_argument('--private-alerts',action='store_true',help='ring without showing chat names or reply text')
+parser.add_argument('--blink-bell',action='store_true',help='send generic live reply alerts through Blink Bell instead of local notifications')
 args = parser.parse_args()
 args.live = not args.demo
 events = queue.Queue()
@@ -128,6 +129,27 @@ def preview_text(value,limit):
     value=' '.join(''.join(ch if ch.isprintable() else ' ' for ch in value).split())
     return value if len(value)<=limit else value[:limit-1]+'…'
 
+def blink_reply():
+    try:
+        subprocess.run(['ring','-title','Claw Chat','-state','attention','New reply'],
+                       stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=10)
+    except (OSError,subprocess.SubprocessError):
+        sys.stdout.write('\a'); sys.stdout.flush()
+
+def alert_reply(name,text):
+    if args.quiet:
+        return
+    if args.live and args.blink_bell:
+        threading.Thread(target=blink_reply,daemon=True).start()
+        return
+    if sys.platform=='darwin' and not args.private_alerts:
+        threading.Thread(target=notify_reply,args=(name,text),daemon=True).start()
+        return
+    sys.stdout.write('\a')
+    if os.getenv('KITTY_WINDOW_ID'):
+        sys.stdout.write('\033]99;o=unfocused;Claw Chat: new reply\033\\')
+    sys.stdout.flush()
+
 def notify_reply(name,text):
     # Pass user-controlled text as arguments, never executable AppleScript.
     script=('on run argv\n'
@@ -234,14 +256,7 @@ def main(s):
     unread=set(); updates=queue.Queue()
     def incoming(r,text):
         unread.add(r)
-        if not args.quiet:
-            if sys.platform=='darwin' and not args.private_alerts:
-                threading.Thread(target=notify_reply,args=(names[r],text),daemon=True).start()
-                return
-            sys.stdout.write('\a')
-            if os.getenv('KITTY_WINDOW_ID'):
-                sys.stdout.write('\033]99;o=unfocused;Claw Chat: new reply\033\\')
-            sys.stdout.flush()
+        alert_reply(names[r],text)
     if args.live:
         def watch():
             previous={r['key']:r.get('lastAssistantMessage') for r in sessions}

@@ -32,4 +32,6 @@ OPENCLAW_CONFIG_PATH="$HOME/.openclaw/claw-chat-remote.json" ./claw-chat
 
 Use the gateway WebSocket address, not the browser chat page. Do not commit private configuration or credentials.
 
+Run `clawchat --blink-bell` with Blink Bell's configured `ring` on PATH to replace local alerts with a generic “Claw Chat: New reply” push for each detected reply across visible sessions, even while tmux is attached. No chat names or reply text are passed to ring. A failed command falls back to the terminal bell. Use only one instance with this option to avoid duplicate alerts. Demo mode never sends pushes; `--quiet` disables all alerts.
+
 On macOS, reply notifications show the conversation name and up to 120 characters of the answer. Use `--private-alerts` for a generic bell instead, or `--quiet` to disable alerts. Notification visibility (including on the lock screen) depends on macOS settings.
