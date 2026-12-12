@@ -12,9 +12,16 @@ From the repository directory in a terminal with Python 3 and curses:
 
 ## Use your own sessions
 
-Run `./claw-chat` with the OpenClaw CLI on your PATH and your gateway already configured. Live mode loads recent session history and sends messages to the selected conversation. Live replies appear when complete. No gateway credentials or conversations are bundled.
+Run `./claw-chat` with the OpenClaw CLI on your PATH and your gateway already configured. Live mode loads recent session history and sends messages to the selected conversation. While waiting for a local send, Claw Chat checks chat history every three seconds for published assistant commentary. The latest progress bubble gives way to the final reply. If no commentary is available you see “Thinking…”. Private reasoning is not shown. No gateway credentials or conversations are bundled.
 
 **Controls:** Enter sends, Ctrl+N inserts a newline, Ctrl+T creates a chat, Tab switches chats, Page Up/Down scrolls, and Ctrl+X quits. The footer also accepts mouse clicks. The chat header shows the current session model. Type `/model` and press Enter to open the model list, then click a row to change only that chat. Arrow keys, Page Up/Down, and Enter also work; Esc cancels. Demo mode offers two offline sample models.
+
+## Copy and edit
+
+- Click a bubble, then click **Copy** above the draft. Or press Ctrl+R, move with ↑/↓ and press Ctrl+C, Enter or y. Esc cancels. This copies the whole message with original Markdown, not the screen borders or line wrapping.
+- Click **Paste** or press Ctrl+V to insert the host clipboard at the cursor. Use your terminal’s Paste command for the device clipboard over SSH. Bracketed paste inserts multiple lines without sending them.
+- Ctrl+A / Ctrl+E jump to the start / end of the entire draft. Ctrl+U clears it; Ctrl+K cuts it. Sent messages are read-only.
+- Uses macOS pbcopy/pbpaste, Wayland wl-clipboard or X11 xclip. When remote, in tmux, or without a host clipboard, copy also requests terminal clipboard access (OSC 52, subject to terminal settings). Without a working host copy command, Ctrl+V uses the in-app copy.
 
 ## Connect to a remote gateway
 

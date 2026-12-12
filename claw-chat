@@ -5,6 +5,7 @@ import re, base64, sys, tempfile, binascii
 from pathlib import Path
 from textwrap import wrap
 from chat_markup import formatted_lines
+import chat_controls as controls
 import model_picker as models
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -201,9 +202,22 @@ def alert_reply(name='',text=''):
         sys.stdout.write('\033]99;o=unfocused;Claw Chat: new reply\033\\')
     sys.stdout.flush()
 
+def poll_progress(room, sid, since, done):
+    params=json.dumps({'sessionKey':sid,'limit':12})
+    while not done.wait(3):
+        try:
+            out=subprocess.run(['openclaw','gateway','call','chat.history','--params',params,'--json'],
+                               capture_output=True,text=True,timeout=10,check=True)
+            text=controls.latest_progress(json.loads(out.stdout)['messages'],since)
+            if text and not done.is_set(): events.put((room,(done,text)))
+        except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
+            continue
+
 def reply(room, sid, prompt):
+    done=threading.Event()
     try:
         if args.live:
+            threading.Thread(target=poll_progress,args=(room,sid,int(time.time()*1000),done),daemon=True).start()
             p = subprocess.run(['openclaw','agent','--session-key',sid,'--message-file','-','--json'],
                                input=prompt, capture_output=True, text=True, timeout=600)
             if p.returncode: raise ValueError(p.stderr[-600:] or 'Agent command failed')
@@ -216,7 +230,8 @@ def reply(room, sid, prompt):
             for word in ('This is an offline streaming preview. Switch chats while this is arriving; your draft and reading position stay in their own chat.').split():
                 events.put((room,word+' ')); time.sleep(.075)
     except Exception as e: events.put((room,'Error: '+str(e)))
-    finally: events.put((room,None))
+    finally:
+        done.set(); events.put((room,None))
 
 COMMAND_HELP='/btw <question> (or /side) · /stop · /status · /model · /new · /help or /commands'
 def slash_rpc(cmd, sid, question):
@@ -283,10 +298,10 @@ def main(s):
             if out.returncode: raise ValueError(out.stderr[-300:] or 'Gateway unavailable')
             rows=[]
             for m in json.loads(out.stdout)['messages']:
-                if m.get('role') not in ('user','assistant'): continue
+                if m.get('display') is False or m.get('role') not in ('user','assistant'): continue
                 v=m.get('content',[])
                 t=history_text(v,ids[r],refs)
-                if t.strip(): rows.append(('You' if m['role']=='user' else 'Old Charlie',t))
+                if t.strip(): rows.append(('You' if m['role']=='user' else 'Progress' if controls.commentary(m) else 'Old Charlie',t))
             history.put((r,rows,refs))
         except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))],{}))
     def active_keys(rows):
@@ -325,6 +340,7 @@ def main(s):
         try: msg=slash_rpc(cmd,sid,question)
         except Exception as err: msg=str(err)
         command_results.put((r,cmd,msg))
+    selected=None; focus=None; status=''; until=0; copied=''; internal=False
     cachekey=None
     while True:
         while not activity.empty():
@@ -345,6 +361,7 @@ def main(s):
             r=ids.index(key)
             if not busy[r]: fetched.discard(r)
             last=row.get("lastAssistantMessage")
+            if isinstance(last,dict) and controls.commentary(last): continue
             incoming(r,last.get("text") if isinstance(last,dict) else last)
         order=sorted((j for j,k in enumerate(ids) if k in meta and owner(meta[k])==agent),key=lambda j:stamp(meta[ids[j]]),reverse=True)
         if room not in order: room=order[0] if order else empty
@@ -353,13 +370,20 @@ def main(s):
             if not chats[room]: chats[room]=[('Notice','Loading history…')]
             threading.Thread(target=fetch,args=(room,),daemon=True).start()
         while not history.empty():
-            r,messages,refs=history.get_nowait(); chats[r]=messages; refs_by_room[r]=refs; loading.discard(r); cachekey=None
+            r,messages,refs=history.get_nowait()
+            if r==room: selected=None
+            chats[r]=messages; refs_by_room[r]=refs; loading.discard(r); cachekey=None
         while not events.empty():
             r,chunk=events.get()
             if chunk is None:
                 busy[r]=False
                 if not args.live: incoming(r,chats[r][-1][1])
+            elif isinstance(chunk,tuple):
+                if not chunk[0].is_set() and chats[r][-1][0]=='Progress':
+                    chats[r][-1]=('Progress',chunk[1])
+            elif chats[r][-1][0]=='Progress': chats[r][-1]=('Old Charlie',chunk)
             else: chats[r][-1]=('Old Charlie',chats[r][-1][1]+chunk)
+        if focus!=room: selected=None; focus=room; until=0
         h,w=s.getmaxyx(); s.erase()
         def put(y,x,t,a=0):
             if 0<=y<h and 0<=x<w:
@@ -392,8 +416,10 @@ def main(s):
         if signature!=cachekey:
             cachekey=signature
             anchors=[]
-            rows=[]
+            rows=[]; bubbles=[]
             for who,msg in chats[room]+notices.get(room,[]):
+                begin=len(rows)
+                original=IMAGE.sub(lambda m:'[Image]' if m[1].startswith(('data:','claw-preview:')) else m[0],msg)
                 if who=='Old Charlie': who=agents[agent]
                 mine=who=='You'
                 color=c.color_pair(2 if mine else 1)
@@ -418,15 +444,24 @@ def main(s):
                     anchors.append((len(rows),len(pad)+2,cols,height,data))
                     rows.extend([('',0)]*height)
                 rows.extend([(pad+'╰'+'─'*(span+2)+'╯',color),('',0)])
+                bubbles.append((begin,len(rows)-1,len(pad),span+4,original))
         visible=max(0,h-10); end=max(0,len(rows)-visible)
         top=end if tops[room] is None else min(tops[room],end)
         for j,(line,a,*body) in enumerate(rows[top:top+visible]):
-            put(4+j,x,line,a)
+            highlight=0
+            if selected is not None:
+                lo,hi,left,_,_=bubbles[selected]
+                if lo<=top+j<hi:
+                    highlight=c.A_REVERSE
+                    put(4+j,x+left,line[left:],a|highlight)
+            if not highlight: put(4+j,x,line,a)
             if body:
                 offset,runs=body[0]
-                for dx,t,attr in runs: put(4+j,x+offset+dx,t,attr)
+                for dx,t,attr in runs: put(4+j,x+offset+dx,t,attr|highlight)
         put(h-6,x,'─'*width,c.A_DIM)
-        put(h-5,x,'Thinking…' if busy[room] or ids[room] in running else 'MESSAGE',c.color_pair(3))
+        hint='Thinking…' if busy[room] or ids[room] in running else 'MESSAGE · ^R select · ^V paste · ^K cut'
+        if selected is not None: hint='Copy · ↑/↓ select · ^C copy · Esc cancel'
+        put(h-5,x,status if time.monotonic()<until else hint,c.color_pair(3)|c.A_BOLD)
         draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
         pos=min(positions.get(room,len(drafts[room])),len(drafts[room]))
         before=drafts[room][:pos].split('\n')
@@ -438,8 +473,8 @@ def main(s):
         first=max(0,row-1)
         for j,line in enumerate(draftlines[first:first+2]): put(h-4+j,x,line)
         caret=(max(0,h-4+row-first),min(w-1,x+col))
-        put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat ',c.A_REVERSE)
-        put(h-1,44,'^G agent · ^T new · Tab chat · ^N newline · PgUp/Dn',c.A_DIM)
+        put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat │ Paste ',c.A_REVERSE)
+        put(h-1,51,'^R select · ^V paste · ^G agent · ^N newline',c.A_DIM)
         s.move(*caret); s.refresh()
         while not completed.empty():
             key,data=completed.get_nowait(); pending.discard(key); ready_images[key]=data
@@ -471,6 +506,13 @@ def main(s):
             if b & getattr(c,'BUTTON4_PRESSED',0): k=c.KEY_PPAGE
             elif b & getattr(c,'BUTTON5_PRESSED',0): k=c.KEY_NPAGE
             elif not b & (c.BUTTON1_CLICKED|c.BUTTON1_RELEASED): continue
+            elif my==h-5 and x<=mx<x+4 and selected is not None: k='\x03'
+            elif x<=mx and 4<=my<h-6:
+                selected=next((i for i,(lo,hi,left,size,_) in enumerate(bubbles)
+                               if lo<=my-4+top<hi and left<=mx-x<left+size),None)
+                until=0; continue
+            elif h-4<=my<=h-3 and mx>=x: selected=None; continue
+            elif my==h-1 and 43<=mx<49: k='\x16'
             elif my==h-1 and 32<=mx<42: k='\x14'
             elif my==h-1 and mx<30: k='\n' if mx<6 else '\t' if mx<14 else '\x10' if mx<24 else '\x18'
             elif side and mx<side and my in (0,3): picker=not picker; continue
@@ -478,6 +520,44 @@ def main(s):
                 agent=anames[agentstart+my-5]; picker=False; start=0; continue
             elif side and mx<side and not picker and 5<=my<5+min(cap,len(order)-start): room=order[start+my-5]; unread.discard(room); continue
             else: continue
+        insert=None
+        if k=='\x1b':
+            insert=controls.paste_after_escape(s)
+            selected=None; until=0
+            if insert is None: continue
+        if k=='\x12' or selected is not None and k in (c.KEY_UP,c.KEY_DOWN):
+            if not bubbles: continue
+            if selected is None:
+                selected=max((i for i,b in enumerate(bubbles) if b[0]<top+visible),default=0)
+            elif k=='\x12': selected=None; continue
+            else: selected=max(0,min(len(bubbles)-1,selected+(1 if k==c.KEY_DOWN else -1)))
+            lo,hi=bubbles[selected][:2]
+            if lo<top or hi>top+visible: tops[room]=min(end,lo)
+            until=0; continue
+        if k=='\x03' or selected is not None and k in ('\n','\r',c.KEY_ENTER,'y'):
+            if selected is None: continue
+            copied=bubbles[selected][-1]
+            internal=not controls.copy(copied,terminal_packet)
+            status='Copied in ClawChat · ^V paste' if internal else 'Copied'
+            until=time.monotonic()+2; selected=None; continue
+        if k not in (c.KEY_PPAGE,c.KEY_NPAGE,c.KEY_RESIZE): selected=None
+        if k=='\x01': positions[room]=0; continue
+        if k=='\x05': positions[room]=len(drafts[room]); continue
+        if k in ('\x15','\x0b'):
+            if k=='\x0b' and drafts[room]:
+                copied=drafts[room]
+                internal=not controls.copy(copied,terminal_packet)
+                status='Cut in ClawChat · ^V paste' if internal else 'Cut'
+                until=time.monotonic()+2
+            drafts[room]=''; positions[room]=0; continue
+        if k=='\x16':
+            try: insert=controls.clean(copied if internal else controls.clipboard())
+            except (OSError,UnicodeError,subprocess.SubprocessError):
+                insert=copied
+                if not insert: status='Use terminal Paste'; until=time.monotonic()+2
+        if insert is not None:
+            drafts[room]=drafts[room][:pos]+insert+drafts[room][pos:]
+            positions[room]=pos+len(insert); continue
         if k in ('\n','\r',c.KEY_ENTER) and drafts[room].strip().startswith('/'):
             cmd,*rest=drafts[room].strip().split(None,1); arg=rest[0] if rest else ''
             cmd=cmd.lower()
@@ -494,13 +574,13 @@ def main(s):
                             put(h-5,x,'Loading models…',c.A_BOLD); s.refresh()
                             sid=ids[room]
                             options=models.available_models(sid) if args.live else models.DEMO_MODELS
-                            selected=models.choose(s,options,current)
-                            if selected is None or selected==current: continue
+                            choice=models.choose(s,options,current)
+                            if choice is None or choice==current: continue
                             if args.live:
                                 put(h-5,x,'Changing model…',c.A_BOLD); s.refresh()
-                                models.rpc('sessions.patch',{'key':sid,'model':selected})
-                            else: meta[sid]['model']=selected
-                            msg='Selected '+selected+(' · awaiting session refresh' if args.live else '')
+                                models.rpc('sessions.patch',{'key':sid,'model':choice})
+                            else: meta[sid]['model']=choice
+                            msg='Selected '+choice+(' · awaiting session refresh' if args.live else '')
                         except (ValueError,KeyError,OSError,subprocess.SubprocessError,c.error) as e:
                             msg='Model picker: '+str(e)
                 elif cmd=='/status': msg=names[room]+' · '+('Thinking' if busy[room] or ids[room] in running else 'Idle')
@@ -553,7 +633,7 @@ def main(s):
                     if args.live:
                         threading.Thread(target=generate_title,args=(room,ids[room],agent,prompt),daemon=True).start()
                 meta[ids[room]]['lastInteractionAt']=int(time.time()*1000); start=0
-                chats[room].extend([('You',prompt),('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
+                chats[room].extend([('You',prompt),('Progress','Thinking…') if args.live else ('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
                 threading.Thread(target=reply,args=(room,ids[room],prompt),daemon=True).start()
         elif k==c.KEY_LEFT: positions[room]=max(0,pos-1)
         elif k==c.KEY_RIGHT: positions[room]=min(len(drafts[room]),pos+1)
@@ -573,8 +653,8 @@ if __name__=='__main__':
         except c.error:
             pass
         try:
-            sys.stdout.write('\033[5 q'); sys.stdout.flush()  # native blinking beam
+            sys.stdout.write('\033[?2004h\033[5 q'); sys.stdout.flush()  # native blinking beam
             main(s)
         finally:
-            sys.stdout.write('\033[0 q'); sys.stdout.flush()
+            sys.stdout.write('\033[?2004l\033[0 q'); sys.stdout.flush()
     c.wrapper(run)
