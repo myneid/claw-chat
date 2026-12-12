@@ -5,12 +5,14 @@ import re, base64, sys, tempfile, binascii
 from pathlib import Path
 from textwrap import wrap
 from chat_markup import formatted_lines
+import model_picker as models
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--live', action='store_true', help='send submitted messages to OpenClaw')
 parser.add_argument('--demo', action='store_true', help='use offline sample chats')
-parser.add_argument('--quiet',action='store_true',help='disable incoming reply alerts')
-parser.add_argument('--private-alerts',action='store_true',help='ring without showing chat names or reply text')
+parser.add_argument('--quiet',action='store_true',help='disable alerts')
+parser.add_argument('--private-alerts',action='store_true',help='compatibility option; alerts are generic')
+parser.add_argument('--blink-bell',action='store_true',help='send generic live reply alerts through Blink Bell instead of local notifications')
 args = parser.parse_args()
 args.live = not args.demo
 events = queue.Queue()
@@ -122,21 +124,23 @@ def draw_images(items,old):
             out.append(graphics_packet(f'\033_G{header}m={int(j+4096<len(data))};{data[j:j+4096]}\033\\'))
     sys.stdout.write(''.join(out)+'\0338'); sys.stdout.flush()
 
-def preview_text(value,limit):
-    if not isinstance(value,str): return ''
-    value=' '.join(''.join(ch if ch.isprintable() else ' ' for ch in value).split())
-    return value if len(value)<=limit else value[:limit-1]+'…'
-
-def notify_reply(name,text):
-    # Pass user-controlled text as arguments, never executable AppleScript.
-    script=('on run argv\n'
-            'display notification (item 2 of argv) with title "Claw Chat" '
-            'subtitle (item 1 of argv) sound name "Glass"\nend run')
+def blink_reply():
     try:
-        subprocess.run(['/usr/bin/osascript','-e',script,'--',preview_text(name,60) or 'Conversation',
-                        preview_text(text,120) or 'New reply'],capture_output=True,check=True,timeout=6)
+        subprocess.run(['ring','-title','Claw Chat','-state','attention','New reply'],
+                       stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=10)
     except (OSError,subprocess.SubprocessError):
         sys.stdout.write('\a'); sys.stdout.flush()
+
+def alert_reply():
+    if args.quiet:
+        return
+    if args.live and args.blink_bell:
+        threading.Thread(target=blink_reply,daemon=True).start()
+        return
+    sys.stdout.write('\a')
+    if sys.platform!='darwin' and os.getenv('KITTY_WINDOW_ID'):
+        sys.stdout.write('\033]99;o=unfocused;Claw Chat: new reply\033\\')
+    sys.stdout.flush()
 
 def reply(room, sid, prompt):
     try:
@@ -155,7 +159,7 @@ def reply(room, sid, prompt):
     except Exception as e: events.put((room,'Error: '+str(e)))
     finally: events.put((room,None))
 
-COMMAND_HELP='/btw <question> (or /side) · /stop · /status · /new · /help or /commands'
+COMMAND_HELP='/btw <question> (or /side) · /stop · /status · /model · /new · /help or /commands'
 def slash_rpc(cmd, sid, question):
     method,params=('chat.abort',{'sessionKey':sid}) if cmd=='/stop' else ('sessions.companion.ask',{'sessionKey':sid,'question':question})
     out=subprocess.run(['openclaw','gateway','call',method,'--params',json.dumps(params),'--timeout','120000','--json'],capture_output=True,text=True,timeout=125)
@@ -206,7 +210,7 @@ def main(s):
     agent='main'; picker=False; start=0; agentstart=0; newkeys=set()
     # Permanent empty view; stable room indexes keep background events correctly routed.
     empty=len(ids); ids.append(''); names.append('No active chats · Ctrl+T to start'); chats.append([])
-    drafts=['']*len(ids); tops=[None]*len(ids); busy=[False]*len(ids); room=0; sidebar=True
+    positions={}; drafts=['']*len(ids); tops=[None]*len(ids); busy=[False]*len(ids); room=0; sidebar=True
     fetched=set(); history=queue.Queue(); loading=set()
     refs_by_room={}; ready_images={}; pending=set(); completed=queue.Queue()
     def load_image(key):
@@ -231,16 +235,9 @@ def main(s):
     running=active_keys(sessions) if args.live else set()
     activity=queue.Queue()
     unread=set(); updates=queue.Queue()
-    def incoming(r,text):
+    def incoming(r):
         unread.add(r)
-        if not args.quiet:
-            if sys.platform=='darwin' and not args.private_alerts:
-                threading.Thread(target=notify_reply,args=(names[r],text),daemon=True).start()
-                return
-            sys.stdout.write('\a')
-            if os.getenv('KITTY_WINDOW_ID'):
-                sys.stdout.write('\033]99;o=unfocused;Claw Chat: new reply\033\\')
-            sys.stdout.flush()
+        alert_reply()
     if args.live:
         def watch():
             previous={r['key']:r.get('lastAssistantMessage') for r in sessions}
@@ -288,8 +285,7 @@ def main(s):
                 chats.append([]); drafts.append(''); tops.append(None); busy.append(False)
             r=ids.index(key)
             if not busy[r]: fetched.discard(r)
-            last=row.get("lastAssistantMessage")
-            incoming(r,last.get("text") if isinstance(last,dict) else last)
+            incoming(r)
         order=sorted((j for j,k in enumerate(ids) if k in meta and owner(meta[k])==agent),key=lambda j:stamp(meta[ids[j]]),reverse=True)
         if room not in order: room=order[0] if order else empty
         if args.live and room!=empty and room not in fetched:
@@ -302,7 +298,7 @@ def main(s):
             r,chunk=events.get()
             if chunk is None:
                 busy[r]=False
-                if not args.live: incoming(r,chats[r][-1][1])
+                if not args.live: incoming(r)
             else: chats[r][-1]=('Old Charlie',chats[r][-1][1]+chunk)
         h,w=s.getmaxyx(); s.erase()
         def put(y,x,t,a=0):
@@ -323,6 +319,9 @@ def main(s):
                 for n,j in enumerate(order[start:start+cap]): put(5+n,1,(' ● ' if j in unread else ' ▸ ' if j==room else '   ')+names[j][:side-5],c.A_REVERSE if room==j else 0)
             for y in range(2,h-1): put(y,side-1,'│',c.A_DIM)
         put(2,x,names[room],c.A_BOLD)
+        current=models.current_model(meta.get(ids[room],{}))
+        if not args.live and current=='unknown': current=models.DEMO_MODELS[0]
+        if room!=empty: put(3,x,'Model: '+current,c.color_pair(1))
         while not titles.empty():
             r,title=titles.get_nowait()
             if title: names[r]=title
@@ -369,8 +368,16 @@ def main(s):
         put(h-6,x,'─'*width,c.A_DIM)
         put(h-5,x,'Thinking…' if busy[room] or ids[room] in running else 'MESSAGE',c.color_pair(3))
         draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
-        for j,line in enumerate(draftlines[-2:]): put(h-4+j,x,line)
-        caret=s.getyx() if draftlines[-1] else (max(0,h-4+min(1,len(draftlines)-1)),min(x,w-1))
+        pos=min(positions.get(room,len(drafts[room])),len(drafts[room]))
+        before=drafts[room][:pos].split('\n')
+        row=sum(max(1,(len(t)+width-1)//width) for t in before[:-1])
+        n=len(before[-1]); col=n%width
+        row+=n//width
+        if n and not col and drafts[room][pos:pos+1] in ('','\n'):
+            row-=1; col=width
+        first=max(0,row-1)
+        for j,line in enumerate(draftlines[first:first+2]): put(h-4+j,x,line)
+        caret=(max(0,h-4+row-first),min(w-1,x+col))
         put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat ',c.A_REVERSE)
         put(h-1,44,'^G agent · ^T new · Tab chat · ^N newline · PgUp/Dn',c.A_DIM)
         s.move(*caret); s.refresh()
@@ -418,6 +425,24 @@ def main(s):
             if cmd=='/new' and not arg: k='\x14'
             else:
                 if cmd in ('/','/help','/commands'): msg=COMMAND_HELP
+                elif cmd=='/model':
+                    if arg: msg='Usage: /model'
+                    elif room==empty: msg='Select a session first.'
+                    else:
+                        try:
+                            if painted: draw_images([],painted); painted=[]
+                            put(h-5,x,'Loading models…',c.A_BOLD); s.refresh()
+                            sid=ids[room]
+                            options=models.available_models(sid) if args.live else models.DEMO_MODELS
+                            selected=models.choose(s,options,current)
+                            if selected is None or selected==current: continue
+                            if args.live:
+                                put(h-5,x,'Changing model…',c.A_BOLD); s.refresh()
+                                models.rpc('sessions.patch',{'key':sid,'model':selected})
+                            else: meta[sid]['model']=selected
+                            msg='Selected '+selected+(' · awaiting session refresh' if args.live else '')
+                        except (ValueError,KeyError,OSError,subprocess.SubprocessError,c.error) as e:
+                            msg='Model picker: '+str(e)
                 elif cmd=='/status': msg=names[room]+' · '+('Thinking' if busy[room] or ids[room] in running else 'Idle')
                 elif cmd not in ('/btw','/side','/stop'): msg='Unsupported command. '+COMMAND_HELP
                 elif room==empty or not args.live: msg='Select a live session first.'
@@ -459,7 +484,7 @@ def main(s):
                 s.erase(); put(0,1,'Graphics preview · press any key to return'); s.refresh()
                 subprocess.run([kitten,'icat','--place',f'{max(1,w-4)}x{max(1,h-4)}@2x2','--transfer-mode','stream',str(Path(__file__).resolve().with_name('preview.png'))])
                 s.timeout(-1); s.get_wch(); subprocess.run([kitten,'icat','--clear']); s.timeout(65); s.clear()
-            else: c.beep()
+            elif not args.quiet: sys.stdout.write('\a'); sys.stdout.flush()
         elif k in ('\n','\r',c.KEY_ENTER):
             prompt=drafts[room].strip()
             if prompt and room!=empty and not busy[room] and room not in loading:
@@ -470,9 +495,16 @@ def main(s):
                 meta[ids[room]]['lastInteractionAt']=int(time.time()*1000); start=0
                 chats[room].extend([('You',prompt),('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
                 threading.Thread(target=reply,args=(room,ids[room],prompt),daemon=True).start()
-        elif k in (c.KEY_BACKSPACE,'\x7f','\b'): drafts[room]=drafts[room][:-1]
-        elif k=='\x0e': drafts[room]+='\n'
-        elif isinstance(k,str) and k.isprintable(): drafts[room]+=k
+        elif k==c.KEY_LEFT: positions[room]=max(0,pos-1)
+        elif k==c.KEY_RIGHT: positions[room]=min(len(drafts[room]),pos+1)
+        elif k in (c.KEY_BACKSPACE,'\x7f','\b'):
+            if pos:
+                drafts[room]=drafts[room][:pos-1]+drafts[room][pos:]
+                positions[room]=pos-1
+        elif k=='\x0e' or isinstance(k,str) and k.isprintable():
+            char='\n' if k=='\x0e' else k
+            drafts[room]=drafts[room][:pos]+char+drafts[room][pos:]
+            positions[room]=pos+1
 
 if __name__=='__main__':
     def run(s):
