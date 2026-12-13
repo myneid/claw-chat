@@ -7,6 +7,7 @@ from textwrap import wrap
 from chat_markup import formatted_lines
 import chat_controls as controls
 import model_picker as models
+import blink_questions
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--live', action='store_true', help='send submitted messages to OpenClaw')
@@ -14,6 +15,7 @@ parser.add_argument('--demo', action='store_true', help='use offline sample chat
 parser.add_argument('--quiet',action='store_true',help='disable alerts')
 parser.add_argument('--private-alerts',action='store_true',help='use a generic bell instead of a message preview')
 parser.add_argument('--blink-bell',action='store_true',help='send generic live reply alerts through Blink Bell instead of local notifications')
+parser.add_argument('--blink-questions',action='store_true',help='forward structured choices from your live turns to encrypted Blink Bell')
 args = parser.parse_args()
 args.live = not args.demo
 events = queue.Queue()
@@ -217,7 +219,12 @@ def reply(room, sid, prompt):
     done=threading.Event()
     try:
         if args.live:
-            threading.Thread(target=poll_progress,args=(room,sid,int(time.time()*1000),done),daemon=True).start()
+            since = int(time.time()*1000)
+            if args.blink_questions and not (args.quiet or args.private_alerts):
+                def notice(text):
+                    events.put((room,(done,text)))
+                threading.Thread(target=blink_questions.watch,args=(sid,since,done,notice),daemon=True).start()
+            threading.Thread(target=poll_progress,args=(room,sid,since,done),daemon=True).start()
             p = subprocess.run(['openclaw','agent','--session-key',sid,'--message-file','-','--json'],
                                input=prompt, capture_output=True, text=True, timeout=600)
             if p.returncode: raise ValueError(p.stderr[-600:] or 'Agent command failed')
