@@ -1,0 +1,99 @@
+"""Opt-in bridge for structured OpenClaw questions during a ClawChat turn."""
+import json
+import subprocess
+import time
+
+
+def gateway(method, params):
+    result = subprocess.run(
+        ['openclaw', 'gateway', 'call', method, '--params', json.dumps(params),
+         '--timeout', '8000', '--json'], capture_output=True, text=True,
+        timeout=12, check=True)
+    return json.loads(result.stdout)
+
+
+def form_for(record):
+    questions = record['questions']
+    if not 1 <= len(questions) <= 3:
+        return None
+    form = []
+    for q in questions:
+        if (q.get('isSecret') or q.get('questionId') == 'required_action'
+                or any(k in q for k in ('secretStore', 'secretStoreExisting', 'resource',
+                                        'url', 'answerFormat', 'defaultAnswers'))):
+            return None
+        options = q['options']
+        if not 1 <= len(options) <= 10:
+            return None
+        choices = []
+        for opt in options:
+            if any(k in opt for k in ('resourceUri', 'preview', 'thumbnail')):
+                return None
+            choice = {'label': opt['label']}
+            if opt.get('description'):
+                choice['description'] = opt['description']
+            choices.append(choice)
+        if len({o['label'].strip() for o in choices}) != len(choices):
+            return None
+        form.append({'question': q['question'], 'options': choices,
+                     'multiSelect': bool(q.get('multiSelect')), 'other': False})
+    return {'questions': form}
+
+
+def answers_for(record, reply):
+    questions = record['questions']
+    if not isinstance(reply, list) or len(reply) != len(questions):
+        raise ValueError('Unexpected answer count')
+    answers = {}
+    for q, selected in zip(questions, reply):
+        values = {o['label']: o.get('value', o['label']) for o in q['options']}
+        if (not isinstance(selected, list) or not selected
+                or not q.get('multiSelect') and len(selected) != 1
+                or len(set(selected)) != len(selected)
+                or any(label not in values for label in selected)):
+            raise ValueError('Invalid selection')
+        answers[q['questionId']] = [values[label] for label in selected]
+    return {'id': record['id'], 'answers': {'answers': answers}}
+
+
+def pending(record, sid, since):
+    return (record.get('sessionKey') == sid and record.get('status') == 'pending'
+            and record['createdAtMs'] >= since and record['expiresAtMs'] > time.time()*1000)
+
+
+def forward(record, form, done, deadline):
+    ttl = int(min(record['expiresAtMs']/1000, deadline) - time.time())
+    if ttl < 1 or done.is_set():
+        return
+    result = subprocess.run(
+        ['ring', 'ask', '--json', '--ttl', f'{ttl}s'], input=json.dumps(form),
+        capture_output=True, text=True, timeout=ttl+5, check=True)
+    if done.is_set():
+        return
+    params = answers_for(record, json.loads(result.stdout))
+    current = gateway('question.get', {'id': record['id']})['question']
+    if (not done.is_set() and time.time() < deadline and current == record
+            and pending(current, record['sessionKey'], record['createdAtMs'])):
+        if gateway('question.resolve', params)['status'] != 'answered':
+            raise ValueError('Not answered')
+
+
+def watch(sid, since, done, notice):
+    seen = set()
+    warned = False
+    deadline = since/1000 + 600
+    while not done.wait(3) and time.time() < deadline:
+        try:
+            for record in gateway('question.list', {})['questions']:
+                if done.is_set():
+                    return
+                if not pending(record, sid, since) or record['id'] in seen:
+                    continue
+                seen.add(record['id'])
+                form = form_for(record)
+                if form:
+                    forward(record, form, done, deadline)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+            if not done.is_set() and not warned:
+                notice('Blink question unavailable. Check OpenClaw for pending questions.')
+                warned = True

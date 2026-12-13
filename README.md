@@ -44,3 +44,19 @@ Run `clawchat --blink-bell` with Blink Bell's configured `ring` on PATH to repla
 In Wink, ClawChat sends the conversation title and up to 120 characters of each reply via OSC 7501. Previews may appear on the lock screen and travel to other attached tmux clients. Use --private-alerts for plain BEL without text, or --quiet for silence. Other terminals fall back to BEL.
 
 In tmux, passthrough must be enabled. With allow-passthrough on, hidden windows fall back to BEL. To opt into previews while hidden, run "tmux set-option -p allow-passthrough all" inside the intended pane (tmux 3.4+). This allows terminal controls from hidden programs in that pane. In a supporting Wink release, clicking a preview can select the originating pane on the local default tmux server. Clients sharing the same session see the switch too.
+
+### Blink question buttons
+
+Run `clawchat --blink-questions` with a form-capable `ring` on PATH and an
+encrypted bell paired to Blink. During live turns you start here, structured
+OpenClaw multiple-choice questions are sent to that bell. Anyone paired to
+it can see the question and answer it; labels may appear on the lock screen.
+Long-press for a single question with up to four choices, or tap to open
+Blink for a longer form or multiple selections. Choose listed answers only.
+The bridge checks the original pending question before resolving it.
+If answered elsewhere, the Blink prompt may remain until timeout.
+
+Ordinary prose, secret prompts, manual actions, execution approvals and
+rich media prompts are not forwarded. Use OpenClaw itself for these,
+custom input, or if delivery fails. Demo, --quiet and --private-alerts
+disable forwarding. Normal reply notifications are unchanged.
