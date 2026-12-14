@@ -131,3 +131,22 @@ def latest_progress(messages, since):
         if text.strip():
             return clean(text)
     return ''
+
+
+def active_keys(rows):
+    return {r['key'] for r in rows if r.get('key') and
+            (r.get('hasActiveRun') or r.get('status') == 'running' or r.get('activeRunIds'))}
+
+
+def completed_replies(rows, previous):
+    # Keep the pre-turn baseline even if the final text arrives before idle.
+    running = active_keys(rows)
+    for row in rows:
+        key = row.get('key')
+        if not key or key in running or row.get('visibility') == 'hidden':
+            continue
+        last = row.get('lastAssistantMessage')
+        old = previous.get(key)
+        previous[key] = last
+        if last and last != old:
+            yield row
