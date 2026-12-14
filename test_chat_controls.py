@@ -46,3 +46,33 @@ class Controls(unittest.TestCase):
         self.assertFalse(controls.latest_progress([row,{'role':'user'}],9))
         self.assertFalse(controls.latest_progress([dict(row,display=False)],9))
         self.assertFalse(controls.latest_progress([dict(row,openclawStreamFallback={})],9))
+
+
+class SidebarTests(unittest.TestCase):
+    def test_marker(self):
+        for selected in (True, False):
+            self.assertEqual(controls.sidebar_marker(True, False, selected), ' ◌ ')
+            self.assertEqual(controls.sidebar_marker(True, True, selected), '●◌ ')
+        self.assertEqual(controls.sidebar_marker(False, True, False), ' ● ')
+        self.assertEqual(controls.sidebar_marker(False, False, True), ' ▸ ')
+
+    def setUp(self):
+        self.row = dict(key='agent:main:test', unread=True, sessionId='abc', lastActivityAt=10)
+        self.loaded = controls.read_revision(self.row)
+
+    def request(self, bottom=True, messages=(('Old Charlie','hello'),), **changes):
+        return controls.read_request(dict(self.row, **changes), 'main', self.loaded, messages, bottom)
+
+    def test_read_patch(self):
+        self.assertEqual(self.request(), dict(key=self.row['key'], agentId='main', unread=False,
+                         expectedSessionId='abc', expectedMarkedUnreadAt=None))
+
+    def test_skip_stale_or_viewer(self):
+        for changes in [dict(unread=False), dict(sharingRole='viewer'), dict(lastActivityAt=11),
+                        dict(markedUnreadAt=20), dict(sessionId='other')]:
+            self.assertIsNone(self.request(**changes))
+
+    def test_skip_unseen(self):
+        self.assertIsNone(self.request(bottom=False))
+        for messages in [[], [('Notice','error')], [('Progress','working')]]:
+            self.assertIsNone(self.request(messages=messages))

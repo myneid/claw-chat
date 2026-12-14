@@ -118,3 +118,26 @@ def completed_replies(rows, previous):
         previous[key] = last
         if last and last != old:
             yield row
+
+
+def sidebar_marker(thinking, unread, selected):
+    if thinking:
+        return '●◌ ' if unread else ' ◌ '
+    return ' ● ' if unread else ' ▸ ' if selected else '   '
+
+
+def read_revision(row):
+    return tuple(row.get(k) for k in ('sessionId', 'lastActivityAt', 'markedUnreadAt',
+                                      'lastAssistantMessage'))
+
+
+def read_request(row, agent, loaded, messages, at_bottom):
+    if (not at_bottom or not messages or messages[-1][0] not in ('Old Charlie', 'You')
+            or not row.get('unread') or row.get('sharingRole') == 'viewer'
+            or loaded != read_revision(row)):
+        return None
+    params = dict(key=row['key'], agentId=agent, unread=False,
+                  expectedMarkedUnreadAt=row.get('markedUnreadAt'))
+    if row.get('sessionId'):
+        params['expectedSessionId'] = row['sessionId']
+    return params
