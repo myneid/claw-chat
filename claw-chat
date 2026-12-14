@@ -304,9 +304,7 @@ def main(s):
                 if t.strip(): rows.append(('You' if m['role']=='user' else 'Progress' if controls.commentary(m) else 'Old Charlie',t))
             history.put((r,rows,refs))
         except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))],{}))
-    def active_keys(rows):
-        return {r["key"] for r in rows if r.get("hasActiveRun", r.get("status")=="running") or r.get("activeRunIds")}
-    running=active_keys(sessions) if args.live else set()
+    running=controls.active_keys(sessions) if args.live else set()
     activity=queue.Queue()
     unread=set(); updates=queue.Queue()
     def incoming(r,text):
@@ -321,11 +319,8 @@ def main(s):
                     out=subprocess.run(proc.args,capture_output=True,text=True,timeout=30,check=True)
                     snapshot=json.loads(out.stdout)['sessions']
                     activity.put(snapshot)
-                    for row in snapshot:
-                        key=row.get('key'); last=row.get('lastAssistantMessage')
-                        if not key or row.get('visibility')=='hidden': continue
-                        if last and previous.get(key)!=last: updates.put(row)
-                        previous[key]=last
+                    for row in controls.completed_replies(snapshot, previous):
+                        updates.put(row)
                 except (OSError,ValueError,subprocess.SubprocessError): continue
         threading.Thread(target=watch,daemon=True).start()
     painted=[]
@@ -344,7 +339,7 @@ def main(s):
     cachekey=None
     while True:
         while not activity.empty():
-            snap=activity.get_nowait(); running=active_keys(snap)
+            snap=activity.get_nowait(); running=controls.active_keys(snap)
             meta={r['key']:r for r in snap if r.get('key') and r.get('visibility')!='hidden'}
             for key,row in meta.items():
                 agents.setdefault(owner(row),owner(row))

@@ -85,3 +85,18 @@ class BlinkBellTests(unittest.TestCase):
         for exc in [FileNotFoundError(), subprocess.TimeoutExpired('ring',10), subprocess.CalledProcessError(1,'ring')]:
             run, out = self.alert('--blink-bell', failure=exc)
             out.write.assert_called_once_with('\a')
+
+
+class CompletionTests(unittest.TestCase):
+    def test_only_once_after_idle(self):
+        from chat_controls import completed_replies
+        previous = {'a': 'prior'}
+        def poll(text, **state):
+            row = dict(key='a', lastAssistantMessage=text, **state)
+            return list(completed_replies([row], previous))
+        self.assertFalse(poll('progress', hasActiveRun=True))
+        self.assertFalse(poll('more', status='running'))
+        self.assertFalse(poll('final', activeRunIds=['run']))
+        self.assertEqual([r['lastAssistantMessage'] for r in poll('final')], ['final'])
+        self.assertFalse(poll('final'))
+        self.assertEqual(len(poll('quick reply')), 1)
