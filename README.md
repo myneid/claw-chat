@@ -44,3 +44,11 @@ Run `clawchat --blink-bell` with Blink Bell's configured `ring` on PATH to repla
 In Wink, ClawChat sends the conversation title and up to 120 characters of each reply via OSC 7501. Previews may appear on the lock screen and travel to other attached tmux clients. Use --private-alerts for plain BEL without text, or --quiet for silence. Other terminals fall back to BEL.
 
 In tmux, passthrough must be enabled. With allow-passthrough on, hidden windows fall back to BEL. To opt into previews while hidden, run "tmux set-option -p allow-passthrough all" inside the intended pane (tmux 3.4+). This allows terminal controls from hidden programs in that pane. In a supporting Wink release, clicking a preview can select the originating pane on the local default tmux server. Clients sharing the same session see the switch too.
+
+### Sidebar status
+
+The sidebar shows ◌ while a chat is thinking and ● for unread messages.
+Live mode syncs unread status with OpenClaw. When the selected chat is idle
+and its latest messages are displayed at the bottom, ClawChat marks it read
+on the Gateway. A terminal left open can therefore mark replies read even
+when you are looking at another window. Background chats are not acknowledged.
