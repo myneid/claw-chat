@@ -60,3 +60,9 @@ Ordinary prose, secret prompts, manual actions, execution approvals and
 rich media prompts are not forwarded. Use OpenClaw itself for these,
 custom input, or if delivery fails. Demo, --quiet and --private-alerts
 disable forwarding. Normal reply notifications are unchanged.
+
+The sidebar shows ◌ while a chat is thinking and ● for unread messages.
+Live mode syncs unread status with OpenClaw. When the selected chat is idle
+and its latest messages are displayed at the bottom, ClawChat marks it read
+on the Gateway. A terminal left open can therefore mark replies read even
+when you are looking at another window. Background chats are not acknowledged.

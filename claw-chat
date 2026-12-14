@@ -300,6 +300,13 @@ def main(s):
         try: data=png_data(IMAGE.fullmatch(gateway_thumbnail(*key))[1])
         except Exception: data=None
         completed.put((key,data))
+    loaded={}; attempted={}; read_results=queue.Queue()
+    def mark_read(r,params):
+        try:
+            subprocess.run(['openclaw','gateway','call','sessions.patch','--params',
+                            json.dumps(params),'--json'],capture_output=True,timeout=15,check=True)
+        except (OSError,subprocess.SubprocessError):
+            read_results.put(r)
     def fetch(r):
         refs={}
         try:
@@ -315,7 +322,7 @@ def main(s):
         except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))],{}))
     running=controls.active_keys(sessions) if args.live else set()
     activity=queue.Queue()
-    unread=set(); updates=queue.Queue()
+    unread={i for i,key in enumerate(ids) if meta.get(key,{}).get('unread')}; updates=queue.Queue()
     def incoming(r,text):
         unread.add(r)
         alert_reply(names[r],text)
@@ -357,6 +364,17 @@ def main(s):
                     ids.append(key); names.append(label or 'Untitled'); chats.append([]); drafts.append(''); tops.append(None); busy.append(False)
                 elif label: names[ids.index(key)]=label
 
+                if 'unread' in row:
+                    r=ids.index(key)
+                    if row['unread']:
+                        unread.add(r)
+                        if not busy[r] and loaded.get(r)!=controls.read_revision(row):
+                            fetched.discard(r)
+                    else: unread.discard(r)
+        while not read_results.empty():
+            r=read_results.get_nowait()
+            unread.add(r)  # Retry only after a fresh sessions.list snapshot.
+            if room==r: status='Could not sync read status'; until=time.monotonic()+3
         while not updates.empty():
             row=updates.get_nowait(); key=row['key']
             if key not in ids:
@@ -369,7 +387,8 @@ def main(s):
             incoming(r,last.get("text") if isinstance(last,dict) else last)
         order=sorted((j for j,k in enumerate(ids) if k in meta and owner(meta[k])==agent),key=lambda j:stamp(meta[ids[j]]),reverse=True)
         if room not in order: room=order[0] if order else empty
-        if args.live and room!=empty and room not in fetched:
+        if args.live and room!=empty and room not in fetched and room not in loading and not busy[room]:
+            loaded[room]=controls.read_revision(meta[ids[room]])
             fetched.add(room); loading.add(room)
             if not chats[room]: chats[room]=[('Notice','Loading history…')]
             threading.Thread(target=fetch,args=(room,),daemon=True).start()
@@ -404,7 +423,7 @@ def main(s):
                 put(3,1,'SELECT AGENT',c.A_BOLD)
                 for n,aid in enumerate(anames[agentstart:agentstart+cap]): put(5+n,1,agents[aid][:side-3],c.A_REVERSE if aid==agent else 0)
             else:
-                for n,j in enumerate(order[start:start+cap]): put(5+n,1,(' ● ' if j in unread else ' ▸ ' if j==room else '   ')+names[j][:side-5],c.A_REVERSE if room==j else 0)
+                for n,j in enumerate(order[start:start+cap]): put(5+n,1,controls.sidebar_marker(busy[j] or ids[j] in running,j in unread,j==room)+names[j][:side-5],c.A_REVERSE if room==j else 0)
             for y in range(2,h-1): put(y,side-1,'│',c.A_DIM)
         put(2,x,names[room],c.A_BOLD)
         current=models.current_model(meta.get(ids[room],{}))
@@ -480,6 +499,19 @@ def main(s):
         put(h-1,0,' Send │ Chats │ Preview │ Quit │ New chat │ Paste ',c.A_REVERSE)
         put(h-1,51,'^R select · ^V paste · ^G agent · ^N newline',c.A_DIM)
         s.move(*caret); s.refresh()
+        if (args.live and room!=empty and not picker and visible
+                and room in fetched and room not in loading and not busy[room]
+                and ids[room] not in running):
+            current=meta[ids[room]]
+            params=controls.read_request(current,owner(current),loaded.get(room),chats[room],top==end)
+            if params and attempted.get(room) is not current:
+                attempted[room]=current
+                threading.Thread(target=mark_read,args=(room,params),daemon=True).start()
+                unread.discard(room)
+            elif not current.get('unread') and top==end and chats[room] and chats[room][-1][0]=='Old Charlie':
+                unread.discard(room)
+        elif args.demo and top==end:
+            unread.discard(room)
         while not completed.empty():
             key,data=completed.get_nowait(); pending.discard(key); ready_images[key]=data
             if len(ready_images)>40: ready_images.pop(next(iter(ready_images)))
@@ -498,7 +530,6 @@ def main(s):
             draw_images(placements,painted); painted=placements
         try: k=s.get_wch()
         except c.error: continue
-        unread.discard(room)
         insert=None
         if k=='\x1b':
             event=controls.paste_after_escape(s)
@@ -533,7 +564,7 @@ def main(s):
             elif side and mx<side and my in (0,3): picker=not picker; continue
             elif side and mx<side and picker and 5<=my<5+min(cap,len(anames)-agentstart):
                 agent=anames[agentstart+my-5]; picker=False; start=0; continue
-            elif side and mx<side and not picker and 5<=my<5+min(cap,len(order)-start): room=order[start+my-5]; unread.discard(room); continue
+            elif side and mx<side and not picker and 5<=my<5+min(cap,len(order)-start): room=order[start+my-5]; continue
             else: continue
         if k=='\x12' or selected is not None and k in (c.KEY_UP,c.KEY_DOWN):
             if not bubbles: continue
@@ -609,7 +640,7 @@ def main(s):
             choices=list(agents); agent=choices[(choices.index(agent)+1)%len(choices)]; start=0; picker=False
         elif order and k in ('\t',c.KEY_DOWN,c.KEY_BTAB,c.KEY_UP):
             n=(order.index(room)+(1 if k in ('\t',c.KEY_DOWN) else -1))%len(order)
-            room=order[n]; unread.discard(room)
+            room=order[n]
             if side and not start<=n<start+cap: start=n
         elif k=='\x14':
             sid=str(uuid.uuid4())
