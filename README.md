@@ -14,7 +14,7 @@ From the repository directory in a terminal with Python 3 and curses:
 
 Run `./claw-chat` with the OpenClaw CLI on your PATH and your gateway already configured. Live mode loads recent session history and sends messages to the selected conversation. While waiting for a local send, Claw Chat checks chat history every three seconds for published assistant commentary. The latest progress bubble gives way to the final reply. If no commentary is available you see “Thinking…”. Private reasoning is not shown. No gateway credentials or conversations are bundled.
 
-**Controls:** Enter sends, Ctrl+N inserts a newline, Ctrl+T creates a chat, Tab switches chats, Page Up/Down scrolls, and Ctrl+X quits. The footer also accepts mouse clicks. The chat header shows the current session model. Type `/model` and press Enter to open the model list, then click a row to change only that chat. Arrow keys, Page Up/Down, and Enter also work; Esc cancels. Demo mode offers two offline sample models.
+**Controls:** Enter sends, Ctrl+N inserts a newline, Ctrl+T creates a chat, Tab switches chats, the mouse wheel scrolls three lines over messages, Page Up/Down scrolls half a screen, and Ctrl+X quits. The footer also accepts mouse clicks. The chat header shows the current session model. Type `/model` and press Enter to open the model list, then click a row to change only that chat. Arrow keys, Page Up/Down, and Enter also work; Esc cancels. Demo mode offers two offline sample models.
 
 ## Copy and edit
 

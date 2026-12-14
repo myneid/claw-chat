@@ -11,6 +11,12 @@ class Controls(unittest.TestCase):
         with patch('sys.argv',['claw-chat','--demo','--quiet']):
             app=runpy.run_path('claw-chat')
         screen=Mock()
+        self.frames=[]
+        def capture():
+            self.frames.append([a.args[:3] for a in screen.addnstr.call_args_list
+                                if 4<=a.args[0]<24 and a.args[1]>=36])
+            screen.addnstr.reset_mock()
+        screen.refresh.side_effect=capture
         screen.getmaxyx.return_value=(30,100)
         screen.get_wch.side_effect=[*keys,'\x18']
         with patch.multiple(c,raw=Mock(),use_default_colors=Mock(),init_pair=Mock(),
@@ -37,6 +43,21 @@ class Controls(unittest.TestCase):
         result=self.play([c.KEY_MOUSE]*3+['\x0b'],clicks)
         self.assertEqual(len(result),2)
         self.assertEqual(result[0],result[1])
+
+    def test_wheel(self):
+        self.play(list('/help\n'*6)+[c.KEY_MOUSE]*3,
+                  [(0,60,8,0,c.BUTTON4_PRESSED),(0,60,26,0,controls.WHEEL_DOWN),
+                   (0,60,8,0,controls.WHEEL_DOWN)])
+        bottom,up,draft,down=self.frames[-4:]
+        self.assertNotEqual(bottom,up)
+        self.assertEqual(up,draft)
+        self.assertEqual(bottom,down)
+
+    def test_sgr_wheel(self):
+        self.play('/help\n'*6+'\x1b[<64;61;9M\x1b[<65;61;9M')
+        bottom,up,down=self.frames[-3:]
+        self.assertNotEqual(bottom,up)
+        self.assertEqual(bottom,down)
 
     def test_progress(self):
         row={'role':'assistant','timestamp':10,'openclawStreamFallback':{'source':'segment'},

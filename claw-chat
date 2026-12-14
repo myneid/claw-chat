@@ -265,6 +265,8 @@ def main(s):
     c.raw(); c.use_default_colors()
     for i,color in enumerate([c.COLOR_CYAN,c.COLOR_MAGENTA,c.COLOR_GREEN],1): c.init_pair(i,color,-1)
     s.keypad(True); s.timeout(65); c.mousemask(c.ALL_MOUSE_EVENTS)
+    if controls.SGR_MOUSE and sys.stdout.isatty():
+        sys.stdout.write('\033[?1000h\033[?1006h'); sys.stdout.flush()
     names=['Workbench','Scratchpad']; ids=[str(uuid.uuid4()) for _ in names]
     chats=[[('Old Charlie','Write a message below, or switch chats.' if args.live else 'Offline playground. Send a message to try streaming, or view the inline image.\n![wave]('+SAMPLE+')')] for _ in names]
     if args.live:
@@ -502,17 +504,28 @@ def main(s):
         try: k=s.get_wch()
         except c.error: continue
         unread.discard(room)
-        if k==c.KEY_MOUSE:
-            try: _,mx,my,_,b=c.getmouse()
+        insert=None
+        if k=='\x1b':
+            event=controls.paste_after_escape(s)
+            if isinstance(event,tuple): k=event
+            else:
+                selected=None; until=0
+                if event is None: continue
+                insert=event
+        if k==c.KEY_MOUSE or isinstance(k,tuple):
+            try: _,mx,my,_,b=k if isinstance(k,tuple) else c.getmouse()
             except c.error: continue
-            wheel=-1 if b & getattr(c,'BUTTON4_PRESSED',0) else 1 if b & getattr(c,'BUTTON5_PRESSED',0) else 0
+            wheel=-1 if b & getattr(c,'BUTTON4_PRESSED',0) else 1 if b & controls.WHEEL_DOWN else 0
             if wheel and side and mx<side:
                 if picker: agentstart=max(0,min(max(0,len(anames)-cap),agentstart+wheel*3))
                 else: start=max(0,min(max(0,len(order)-cap),start+wheel*3))
                 continue
-            if b & getattr(c,'BUTTON4_PRESSED',0): k=c.KEY_PPAGE
-            elif b & getattr(c,'BUTTON5_PRESSED',0): k=c.KEY_NPAGE
-            elif not b & (c.BUTTON1_CLICKED|c.BUTTON1_RELEASED): continue
+            if wheel:
+                if mx>=x and 4<=my<h-6:
+                    target=max(0,top+wheel*3)
+                    tops[room]=None if target>=end else target
+                continue
+            if not b & (c.BUTTON1_CLICKED|c.BUTTON1_RELEASED): continue
             elif my==h-5 and x<=mx<x+4 and selected is not None: k='\x03'
             elif x<=mx and 4<=my<h-6:
                 selected=next((i for i,(lo,hi,left,size,_) in enumerate(bubbles)
@@ -527,11 +540,6 @@ def main(s):
                 agent=anames[agentstart+my-5]; picker=False; start=0; continue
             elif side and mx<side and not picker and 5<=my<5+min(cap,len(order)-start): room=order[start+my-5]; unread.discard(room); continue
             else: continue
-        insert=None
-        if k=='\x1b':
-            insert=controls.paste_after_escape(s)
-            selected=None; until=0
-            if insert is None: continue
         if k=='\x12' or selected is not None and k in (c.KEY_UP,c.KEY_DOWN):
             if not bubbles: continue
             if selected is None:
@@ -663,5 +671,7 @@ if __name__=='__main__':
             sys.stdout.write('\033[?2004h\033[5 q'); sys.stdout.flush()  # native blinking beam
             main(s)
         finally:
+            if controls.SGR_MOUSE:
+                sys.stdout.write('\033[?1006l\033[?1000l')
             sys.stdout.write('\033[?2004l\033[0 q'); sys.stdout.flush()
     c.wrapper(run)

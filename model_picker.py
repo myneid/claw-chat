@@ -1,5 +1,6 @@
 """Session model controls for the curses client."""
 import curses as c
+import chat_controls as controls
 import json
 import subprocess
 
@@ -54,13 +55,15 @@ def choose(screen, options, current):
         screen.refresh()
         try: key = screen.get_wch()
         except c.error: continue
-        if key == '\x1b': return None
+        if key == '\x1b':
+            key = controls.paste_after_escape(screen)
+            if not isinstance(key, tuple): return None
         if key in ('\n', '\r', c.KEY_ENTER): return options[pos]
-        if key == c.KEY_MOUSE:
-            try: _, x, y, _, button = c.getmouse()
+        if key == c.KEY_MOUSE or isinstance(key, tuple):
+            try: _, x, y, _, button = key if isinstance(key, tuple) else c.getmouse()
             except c.error: continue
             if button & getattr(c, 'BUTTON4_PRESSED', 0): key = c.KEY_UP
-            elif button & getattr(c, 'BUTTON5_PRESSED', 0): key = c.KEY_DOWN
+            elif button & controls.WHEEL_DOWN: key = c.KEY_DOWN
             elif (button & (c.BUTTON1_CLICKED | c.BUTTON1_RELEASED) and
                   left <= x < left+width and top < y <= top+height):
                 return options[first+y-top-1]

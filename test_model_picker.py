@@ -26,7 +26,7 @@ class ModelControls(unittest.TestCase):
             self.assertEqual(self.choose([c.KEY_NPAGE, c.KEY_MOUSE]), 'e')
 
     def test_cancel(self):
-        self.assertIsNone(self.choose(['\x1b']))
+        self.assertIsNone(self.choose(['\x1b', c.error()]))
 
     def test_keyboard(self):
         self.assertEqual(self.choose([c.KEY_DOWN, '\n']), 'b')

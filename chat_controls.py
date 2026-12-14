@@ -46,6 +46,36 @@ def clean(text):
     return ''.join(ch for ch in text if ch == '\n' or ch.isprintable())
 
 
+# Older macOS ncurses cannot represent button 5. Ask xterm-compatible
+# terminals for SGR reports instead, and decode them alongside bracketed paste.
+SGR_MOUSE = not hasattr(curses, 'BUTTON5_PRESSED')
+WHEEL_DOWN = getattr(curses, 'BUTTON5_PRESSED', 1 << 40)
+
+
+def sgr_mouse(screen):
+    data = ''
+    for _ in range(32):
+        try:
+            ch = screen.get_wch()
+        except curses.error:
+            return None
+        if ch in ('M', 'm'):
+            try:
+                button, x, y = map(int, data.split(';'))
+            except ValueError:
+                return None
+            code = button & ~28  # Ignore Shift, Meta and Ctrl.
+            if ch == 'm':
+                mask = curses.BUTTON1_RELEASED if code == 0 else 0
+            else:
+                mask = {64: curses.BUTTON4_PRESSED, 65: WHEEL_DOWN}.get(code, 0)
+            return (0, x-1, y-1, 0, mask)
+        if not isinstance(ch, str) or ch not in '0123456789;':
+            return None
+        data += ch
+    return None
+
+
 def paste_after_escape(screen):
     # ncurses returns the leading ESC separately for an unknown CSI sequence.
     prefix = []
@@ -58,6 +88,8 @@ def paste_after_escape(screen):
                 ch = None
             if ch is not None:
                 prefix.append(ch)
+            if prefix == ['[', '<']:
+                return sgr_mouse(screen)
             if ch != expected:
                 for key in reversed(prefix):
                     curses.unget_wch(key)
