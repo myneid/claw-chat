@@ -8,6 +8,7 @@ from chat_markup import formatted_lines
 import chat_controls as controls
 import model_picker as models
 import blink_questions
+from image_paste import DraftImages
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--live', action='store_true', help='send submitted messages to OpenClaw')
@@ -215,7 +216,7 @@ def poll_progress(room, sid, since, done):
         except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
             continue
 
-def reply(room, sid, prompt):
+def reply(room, sid, prompt, attachments=()):
     done=threading.Event()
     try:
         if args.live:
@@ -225,8 +226,14 @@ def reply(room, sid, prompt):
                     events.put((room,(done,text)))
                 threading.Thread(target=blink_questions.watch,args=(sid,since,done,notice),daemon=True).start()
             threading.Thread(target=poll_progress,args=(room,sid,since,done),daemon=True).start()
-            p = subprocess.run(['openclaw','agent','--session-key',sid,'--message-file','-','--json'],
-                               input=prompt, capture_output=True, text=True, timeout=600)
+            command=['openclaw','agent','--session-key',sid,'--message-file','-','--json']
+            payload=prompt
+            if attachments:
+                command=['node',str(Path(__file__).resolve().with_name('send_images.mjs')),shutil.which('openclaw')]
+                payload=json.dumps(dict(sessionKey=sid,message=prompt,attachments=attachments,
+                                        deliver=False,idempotencyKey=str(uuid.uuid4())))
+            p=subprocess.run(command,input=payload,capture_output=True,text=True,timeout=605)
+            if p.returncode and attachments: raise ValueError('Image turn failed · check Gateway and SDK')
             if p.returncode: raise ValueError(p.stderr[-600:] or 'Agent command failed')
             obj = json.loads(p.stdout)
             payloads = obj.get('result',obj).get('payloads',[])
@@ -293,6 +300,7 @@ def main(s):
     agent='main'; picker=False; start=0; agentstart=0; newkeys=set()
     # Permanent empty view; stable room indexes keep background events correctly routed.
     empty=len(ids); ids.append(''); names.append('No active chats · Ctrl+T to start'); chats.append([])
+    pictures=DraftImages()
     positions={}; drafts=['']*len(ids); tops=[None]*len(ids); busy=[False]*len(ids); room=0; sidebar=True
     fetched=set(); history=queue.Queue(); loading=set()
     refs_by_room={}; ready_images={}; pending=set(); completed=queue.Queue()
@@ -483,6 +491,9 @@ def main(s):
                 for dx,t,attr in runs: put(4+j,x+offset+dx,t,attr|highlight)
         put(h-6,x,'─'*width,c.A_DIM)
         hint='Thinking…' if busy[room] or ids[room] in running else 'MESSAGE · ^R select · ^V paste · ^K cut'
+        attached=pictures.by_room.get(room,[])
+        if attached: hint=f'{len(attached)} PNG · ^O add · ^Y remove last'
+        else: hint+=' · ^O image'
         if selected is not None: hint='Copy · ↑/↓ select · ^C copy · Esc cancel'
         put(h-5,x,status if time.monotonic()<until else hint,c.color_pair(3)|c.A_BOLD)
         draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
@@ -526,6 +537,8 @@ def main(s):
                     s.move(*caret); s.refresh(); continue
                 d=ready_images[d]
             placements.append((4+y-top,x+dx,cw,rh,d))
+        if attached and graphics and width>=32:
+            placements.append((h-6,x+width-10,10,2,attached[-1]['content']))
         if placements!=painted:
             draw_images(placements,painted); painted=placements
         try: k=s.get_wch()
@@ -591,11 +604,29 @@ def main(s):
                 status='Cut in ClawChat · ^V paste' if internal else 'Cut'
                 until=time.monotonic()+2
             drafts[room]=''; positions[room]=0; continue
+        if k=='\x0f' and room!=empty:
+            sys.stdout.write(terminal_packet(pictures.request(room))); sys.stdout.flush()
+            status='Paste image within 15s · 3 MB total'; until=time.monotonic()+15
+            continue
+        if k=='\x19':
+            if attached: attached.pop()
+            until=0
+            continue
         if k=='\x16':
             try: insert=controls.clean(copied if internal else controls.clipboard())
             except (OSError,UnicodeError,subprocess.SubprocessError):
                 insert=copied
                 if not insert: status='Use terminal Paste'; until=time.monotonic()+2
+        if insert is not None and insert.startswith('BWOffer:'):
+            ack=pictures.accept(room,insert)
+            if ack:
+                sys.stdout.write(terminal_packet(ack)); sys.stdout.flush()
+            continue
+        if insert is not None and insert.startswith('BWImage:'):
+            try: status=pictures.receive(room,insert)
+            except ValueError as error: status=str(error)
+            until=time.monotonic()+3
+            continue
         if insert is not None:
             drafts[room]=drafts[room][:pos]+insert+drafts[room][pos:]
             positions[room]=pos+len(insert); continue
@@ -667,15 +698,15 @@ def main(s):
                 s.timeout(-1); s.get_wch(); subprocess.run([kitten,'icat','--clear']); s.timeout(65); s.clear()
             elif not args.quiet: sys.stdout.write('\a'); sys.stdout.flush()
         elif k in ('\n','\r',c.KEY_ENTER):
-            prompt=drafts[room].strip()
+            prompt=drafts[room].strip() or ('See attached image.' if attached else '')
             if prompt and room!=empty and not busy[room] and room not in loading:
                 if ids[room] in newkeys:
                     newkeys.discard(ids[room])
                     if args.live:
                         threading.Thread(target=generate_title,args=(room,ids[room],agent,prompt),daemon=True).start()
                 meta[ids[room]]['lastInteractionAt']=int(time.time()*1000); start=0
-                chats[room].extend([('You',prompt),('Progress','Thinking…') if args.live else ('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
-                threading.Thread(target=reply,args=(room,ids[room],prompt),daemon=True).start()
+                chats[room].extend([('You',prompt+(' · %d image(s)'%len(attached) if attached else '')),('Progress','Thinking…') if args.live else ('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
+                threading.Thread(target=reply,args=(room,ids[room],prompt,pictures.by_room.pop(room,[])),daemon=True).start()
         elif k==c.KEY_LEFT: positions[room]=max(0,pos-1)
         elif k==c.KEY_RIGHT: positions[room]=min(len(drafts[room]),pos+1)
         elif k in (c.KEY_BACKSPACE,'\x7f','\b'):
