@@ -135,6 +135,23 @@ def blink_reply():
     except (OSError,subprocess.SubprocessError):
         sys.stdout.write('\a'); sys.stdout.flush()
 
+def intercepted_target():
+    """An opted-in pane reader consumes raw OSC, without terminal passthrough."""
+    pane = os.getenv('TMUX_PANE', '')
+    if not os.getenv('TMUX') or not re.fullmatch(r'%[0-9]{1,10}', pane):
+        return None
+    try:
+        info = subprocess.check_output(
+            ['tmux', 'display-message', '-p', '-t', pane,
+             '#{pid} #{pane_pipe} #{@osc7501_bell}'],
+            text=True, stderr=subprocess.DEVNULL, timeout=1).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.fullmatch(r'([0-9]+) 1 on', info)
+    if match:
+        return 'clawchat/' + match[1] + '/' + pane[1:]
+    return None
+
 def wink_target():
     """Plain Wink, or a reachable pane with a local Wink tmux client."""
     direct = os.getenv('TERM_PROGRAM','').lower() == 'wink'
@@ -189,15 +206,16 @@ def preview_field(value, limit):
 def alert_reply(name='',text=''):
     if args.quiet:
         return
-    if args.live and args.blink_bell:
+    intercepted = intercepted_target() if args.live and not args.private_alerts else None
+    if args.live and args.blink_bell and not intercepted:
         threading.Thread(target=blink_reply,daemon=True).start()
         return
-    target = None if args.private_alerts else wink_target()
+    target = None if args.private_alerts else (intercepted or wink_target())
     if target:
         title = preview_field(name,48)
         msg = preview_field(text,120) or preview_field('New reply',120)
         seq = f'\033]7501;state=done:app=ClawChat:id={target}:title={title}:msg={msg}\033\\'
-        sys.stdout.write(terminal_packet(seq))
+        sys.stdout.write(seq if intercepted else terminal_packet(seq))
         sys.stdout.flush()
         return
     sys.stdout.write('\a')
