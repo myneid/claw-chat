@@ -100,3 +100,24 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual([r['lastAssistantMessage'] for r in poll('final')], ['final'])
         self.assertFalse(poll('final'))
         self.assertEqual(len(poll('quick reply')), 1)
+
+class PaneReaderTests(unittest.TestCase):
+    def packet(self, info, *flags):
+        with patch.dict(os.environ, TERM_PROGRAM='tmux', TMUX='socket', TMUX_PANE='%7'), \
+             patch('sys.argv', ['claw-chat', *flags]), patch('sys.stdout') as out, \
+             patch('subprocess.check_output', return_value=info), patch('subprocess.run') as run:
+            runpy.run_path('claw-chat')['alert_reply']('Room','Hello π')
+            run.assert_not_called()
+            return [c.args[0] for c in out.write.call_args_list]
+
+    def test_raw_osc_in_hidden_or_detached_pane(self):
+        for flags in [(), ('--blink-bell',)]:
+            self.assertEqual(self.packet('42 1 on', *flags),
+                ['\033]7501;state=done:app=ClawChat:id=clawchat/42/7:title=Um9vbQ==:msg=SGVsbG8gz4A=\033\\'])
+
+    def test_opt_in_and_privacy(self):
+        for info in ['42 0 on', '42 1 off', '42 1']:
+            self.assertEqual(self.packet(info), ['\a'])
+        for flag in ['--private-alerts', '--demo']:
+            self.assertEqual(self.packet('42 1 on', flag), ['\a'])
+        self.assertEqual(self.packet('42 1 on','--quiet'), [])

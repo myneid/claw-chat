@@ -66,3 +66,14 @@ Live mode syncs unread status with OpenClaw. When the selected chat is idle
 and its latest messages are displayed at the bottom, ClawChat marks it read
 on the Gateway. A terminal left open can therefore mark replies read even
 when you are looking at another window. Background chats are not acknowledged.
+
+### tmux OSC 7501 interception
+
+For a trusted pane with an OSC 7501 pipe reader (e.g. Tabby with Blink Bell forwarding),
+set `tmux set-option -p @osc7501_bell on` in that pane. With an active pipe, normal
+live alerts emit one raw OSC packet instead of terminal passthrough or a generic
+push. This works while hidden or detached. Use the default invocation; the
+reader takes precedence over --blink-bell for previews. Titles and up to 120
+reply characters can appear on the lock screen. Use --private-alerts to
+withhold previews or --quiet to disable notifications. Unset the option
+before replacing the reader; tmux reports pipe presence, not reader identity.
