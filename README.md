@@ -77,3 +77,32 @@ reader takes precedence over --blink-bell for previews. Titles and up to 120
 reply characters can appear on the lock screen. Use --private-alerts to
 withhold previews or --quiet to disable notifications. Unset the option
 before replacing the reader; tmux reports pipe presence, not reader identity.
+
+### Answering live OpenClaw questions
+
+ClawChat checks question.list every four seconds, including on startup. The
+first pending supported form per listed chat appears below the messages.
+Type /answer 2 for option two, /answer 1,3 for multiple selections, or
+/answer 2 1,3 for two questions. This works while the agent is waiting.
+The Gateway record is checked again before submission. If you answer on
+another device the card disappears on refresh.
+
+For interactive OSC 7501 pushes, use one trusted pane. Add
+`python3 /absolute/path/to/question_pipe.py |` **before** the existing
+Tabby command in the pane's pipe-pane shell pipeline, keeping the existing
+environment and Tabby arguments. Ensure openclaw and a form-capable ring
+are on the pipe's PATH. The helper copies the stream to Tabby unchanged;
+it also recognizes raw state=question packets, verifies the form with
+question.get, and runs ring ask independently of normal reply previews.
+After installing the reader, enable both pane options:
+
+    tmux set-option -p @osc7501_bell on
+    tmux set-option -p @osc7501_questions on
+
+Do not add --blink-questions; it is a legacy direct fallback without this
+reader. With both options on, eligible pending forms across listed chats
+(including background chats) may reach all paired devices and lock screens.
+Restarting the client can re-send still pending forms. Turn the questions
+option off before removing the reader. --quiet and --private-alerts disable
+form pushes, not local answers. Packets over 8192 bytes stay local. There
+is no delivery acknowledgement; use /answer if the phone is unavailable.
