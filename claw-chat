@@ -8,6 +8,7 @@ from chat_markup import formatted_lines
 import chat_controls as controls
 import model_picker as models
 import blink_questions
+import question_pipe
 from image_paste import DraftImages
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -152,6 +153,30 @@ def intercepted_target():
         return 'clawchat/' + match[1] + '/' + pane[1:]
     return None
 
+def question_target():
+    if not args.live or args.quiet or args.private_alerts:
+        return None
+    target = intercepted_target()
+    if target:
+        try:
+            enabled = subprocess.check_output(
+                ['tmux','display-message','-p','-t',os.environ['TMUX_PANE'],'#{@osc7501_questions}'],
+                text=True, stderr=subprocess.DEVNULL, timeout=1)
+            if enabled.strip() == 'on':
+                return target
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def push_question(record, target):
+    packet = question_pipe.packet(target, record)
+    if packet:
+        sys.stdout.write(packet)
+        sys.stdout.flush()
+    return bool(packet)
+
+
 def wink_target():
     """Plain Wink, or a reachable pane with a local Wink tmux client."""
     direct = os.getenv('TERM_PROGRAM','').lower() == 'wink'
@@ -239,7 +264,7 @@ def reply(room, sid, prompt, attachments=()):
     try:
         if args.live:
             since = int(time.time()*1000)
-            if args.blink_questions and not (args.quiet or args.private_alerts):
+            if args.blink_questions and not (args.quiet or args.private_alerts) and not question_target():
                 def notice(text):
                     events.put((room,(done,text)))
                 threading.Thread(target=blink_questions.watch,args=(sid,since,done,notice),daemon=True).start()
@@ -265,7 +290,7 @@ def reply(room, sid, prompt, attachments=()):
     finally:
         done.set(); events.put((room,None))
 
-COMMAND_HELP='/btw <question> (or /side) · /stop · /status · /model · /new · /help or /commands'
+COMMAND_HELP='/answer 2 · /btw <question> (or /side) · /stop · /status · /model · /new · /help or /commands'
 def slash_rpc(cmd, sid, question):
     method,params=('chat.abort',{'sessionKey':sid}) if cmd=='/stop' else ('sessions.companion.ask',{'sessionKey':sid,'question':question})
     out=subprocess.run(['openclaw','gateway','call',method,'--params',json.dumps(params),'--timeout','120000','--json'],capture_output=True,text=True,timeout=125)
@@ -377,6 +402,21 @@ def main(s):
         try: msg=slash_rpc(cmd,sid,question)
         except Exception as err: msg=str(err)
         command_results.put((r,cmd,msg))
+    snapshots=queue.Queue()
+    pending_forms={}
+    submitted=set()
+    answers=queue.Queue()
+    if args.live:
+        threading.Thread(target=blink_questions.poll,args=(snapshots,),daemon=True).start()
+
+    def submit(r,record,params):
+        try:
+            accepted=blink_questions.resolve(record,params)
+            msg='Answered.' if accepted else 'Question changed or closed.'
+        except (OSError,subprocess.SubprocessError,ValueError,TypeError,KeyError):
+            msg='Could not confirm answer. Check OpenClaw.'
+        answers.put((r,record['id'],msg))
+
     selected=None; focus=None; status=''; until=0; copied=''; internal=False
     cachekey=None
     while True:
@@ -397,6 +437,25 @@ def main(s):
                         if not busy[r] and loaded.get(r)!=controls.read_revision(row):
                             fetched.discard(r)
                     else: unread.discard(r)
+        while not answers.empty():
+            r,key,msg=answers.get()
+            submitted.discard(key)
+            notices.setdefault(r,[]).append(('/answer',msg))
+        while not snapshots.empty():
+            records=snapshots.get()
+            if records is None:
+                if room!=empty and not pending_forms:
+                    status='Question sync unavailable'; until=time.monotonic()+2
+                continue
+            fresh=blink_questions.active(records,meta)
+            for sid,record in fresh.items():
+                if pending_forms.get(sid)==record: continue
+                r=ids.index(sid)
+                tops[r]=None
+                target=question_target()
+                if target and not push_question(record,target):
+                    notices.setdefault(r,[]).append(('Notice','Form too large for Blink. Answer here.'))
+            pending_forms=fresh
         while not read_results.empty():
             r=read_results.get_nowait()
             unread.add(r)  # Retry only after a fresh sessions.list snapshot.
@@ -449,7 +508,7 @@ def main(s):
                 put(3,1,'SELECT AGENT',c.A_BOLD)
                 for n,aid in enumerate(anames[agentstart:agentstart+cap]): put(5+n,1,agents[aid][:side-3],c.A_REVERSE if aid==agent else 0)
             else:
-                for n,j in enumerate(order[start:start+cap]): put(5+n,1,controls.sidebar_marker(busy[j] or ids[j] in running,j in unread,j==room)+names[j][:side-5],c.A_REVERSE if room==j else 0)
+                for n,j in enumerate(order[start:start+cap]): put(5+n,1,('❓' if ids[j] in pending_forms else controls.sidebar_marker(busy[j] or ids[j] in running,j in unread,j==room))+names[j][:side-5],c.A_REVERSE if room==j else 0)
             for y in range(2,h-1): put(y,side-1,'│',c.A_DIM)
         put(2,x,names[room],c.A_BOLD)
         current=models.current_model(meta.get(ids[room],{}))
@@ -461,12 +520,18 @@ def main(s):
             else: notices.setdefault(r,[]).append(("Notice","No generated title was saved."))
         while not command_results.empty():
             r,cmd,msg=command_results.get_nowait(); notices.setdefault(r,[]).append((cmd,msg))
-        signature=(len(notices.get(room,[])),room,width,h,len(chats[room]),chats[room][-1] if chats[room] else None)
+        record=pending_forms.get(ids[room])
+        card=[]
+        if record and record['expiresAtMs']>time.time()*1000:
+            card=[('Question',blink_questions.display(record))]
+        else:
+            record=None
+        signature=(record,len(notices.get(room,[])),room,width,h,len(chats[room]),chats[room][-1] if chats[room] else None)
         if signature!=cachekey:
             cachekey=signature
             anchors=[]
             rows=[]; bubbles=[]
-            for who,msg in chats[room]+notices.get(room,[]):
+            for who,msg in chats[room]+notices.get(room,[])+card:
                 begin=len(rows)
                 original=IMAGE.sub(lambda m:'[Image]' if m[1].startswith(('data:','claw-preview:')) else m[0],msg)
                 if who=='Old Charlie': who=agents[agent]
@@ -508,7 +573,7 @@ def main(s):
                 offset,runs=body[0]
                 for dx,t,attr in runs: put(4+j,x+offset+dx,t,attr|highlight)
         put(h-6,x,'─'*width,c.A_DIM)
-        hint='Thinking…' if busy[room] or ids[room] in running else 'MESSAGE · ^R select · ^V paste · ^K cut'
+        hint='Question · /answer 2 · commas for multiple' if record else 'Thinking…' if busy[room] or ids[room] in running else 'MESSAGE · ^R select · ^V paste · ^K cut'
         attached=pictures.by_room.get(room,[])
         if attached: hint=f'{len(attached)} PNG · ^O add · ^Y remove last'
         else: hint+=' · ^O image'
@@ -655,6 +720,18 @@ def main(s):
             if cmd=='/new' and not arg: k='\x14'
             else:
                 if cmd in ('/','/help','/commands'): msg=COMMAND_HELP
+                elif cmd=='/answer':
+                    if not record: msg='No pending choice here.'
+                    elif record['id'] in submitted: msg='Already submitting.'
+                    else:
+                        try:
+                            params=blink_questions.numbered(record,arg)
+                        except (KeyError,ValueError):
+                            msg='Use listed numbers: commas within a question, spaces between questions.'
+                        else:
+                            submitted.add(record['id'])
+                            threading.Thread(target=submit,args=(room,record,params),daemon=True).start()
+                            continue
                 elif cmd=='/model':
                     if arg: msg='Usage: /model'
                     elif room==empty: msg='Select a session first.'

@@ -71,11 +71,17 @@ def forward(record, form, done, deadline):
     if done.is_set():
         return
     params = answers_for(record, json.loads(result.stdout))
+    resolve(record, params, done, deadline)
+
+
+def resolve(record, params, done=None, deadline=float('inf')):
     current = gateway('question.get', {'id': record['id']})['question']
-    if (not done.is_set() and time.time() < deadline and current == record
+    if ((done is None or not done.is_set()) and time.time() < deadline and current == record
             and pending(current, record['sessionKey'], record['createdAtMs'])):
         if gateway('question.resolve', params)['status'] != 'answered':
             raise ValueError('Not answered')
+        return True
+    return False
 
 
 def watch(sid, since, done, notice):
@@ -97,3 +103,47 @@ def watch(sid, since, done, notice):
             if not done.is_set() and not warned:
                 notice('Blink question unavailable. Check OpenClaw for pending questions.')
                 warned = True
+
+
+def display(record):
+    lines = []
+    for q in record['questions']:
+        lines.append(q['question'] + (' (select several)' if q.get('multiSelect') else ''))
+        for i, opt in enumerate(q['options'], 1):
+            detail = opt.get('description')
+            lines.append(f"{i}. {opt['label']}" + (f" — {detail}" if detail else ''))
+    lines.append('Use /answer ' + ' '.join('1,2' if q.get('multiSelect') and len(q['options'])>1 else '1'
+                                         for q in record['questions']) + ' (example)')
+    return '\n'.join(lines)
+
+
+def numbered(record, text):
+    groups = text.split()
+    if len(groups) != len(record['questions']):
+        raise ValueError('One group per question')
+    reply = []
+    for q, group in zip(record['questions'], groups):
+        options = {str(i): o['label'] for i, o in enumerate(q['options'], 1)}
+        reply.append([options[n] for n in group.split(',')])
+    return answers_for(record, reply)
+
+
+def poll(queue):
+    while True:
+        try:
+            queue.put(gateway('question.list', {})['questions'])
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+            queue.put(None)
+        time.sleep(4)
+
+
+def active(records, keys):
+    result = {}
+    for r in records:
+        try:
+            key = r['sessionKey']
+            if key in keys and pending(r, key, 0) and form_for(r):
+                result.setdefault(key, r)
+        except (KeyError, TypeError, AttributeError):
+            continue
+    return result
