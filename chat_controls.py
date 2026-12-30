@@ -117,7 +117,8 @@ def commentary(message):
             and (message.get('phase') == 'commentary' or fallback.get('source') == 'segment'))
 
 
-def latest_progress(messages, since):
+def progress_updates(messages, since):
+    updates = []
     for message in reversed(messages):
         if message.get('role') == 'user':
             break
@@ -125,12 +126,51 @@ def latest_progress(messages, since):
             continue
         content = message.get('content') or []
         if isinstance(content, str):
-            return clean(content)
-        text = '\n'.join(b['text'] for b in content if isinstance(b, dict)
+            text = content
+        else:
+            text = '\n'.join(b['text'] for b in content if isinstance(b, dict)
                          and b.get('type') == 'text' and isinstance(b.get('text'), str))
         if text.strip():
-            return clean(text)
-    return ''
+            updates.append((message.get('timestamp'), clean(text)))
+    return updates[::-1]
+
+
+def latest_progress(messages, since):
+    updates = progress_updates(messages, since)
+    return updates[-1][1] if updates else ''
+
+
+def timeline(messages, notices, expanded, limit):
+    # Local command results belong at the gap where they arrived. They
+    # must not interrupt the live stream or count as a read receipt.
+    gaps = {}
+    for index, _, item in notices:
+        gaps.setdefault(index, []).append(item)
+    output = []
+    group = None
+    for index, (who, text) in enumerate(messages):
+        output.extend((role, body, None) for role, body in gaps.get(index, ()))
+        if who != 'Progress':
+            group = None
+            output.append((who, text, None))
+            continue
+        if group is None:
+            group = len(output)
+            steps = []
+            key = index
+            output.append(None)
+        steps.append(text)
+        opened = key in expanded
+        title = ('▾' if opened else '▸') + f' Progress ({len(steps)})'
+        if opened:
+            body = '\n\n'.join(f'{n}. {step}' for n, step in enumerate(steps, 1))
+        else:
+            body = ' '.join(text.split())
+            if len(body) > limit:
+                body = body[:limit-1] + '…'
+        output[group] = (title, body, key)
+    output.extend((role, body, None) for role, body in gaps.get(len(messages), ()))
+    return output
 
 
 def active_keys(rows):

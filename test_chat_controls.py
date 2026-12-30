@@ -97,3 +97,35 @@ class SidebarTests(unittest.TestCase):
         self.assertIsNone(self.request(bottom=False))
         for messages in [[], [('Notice','error')], [('Progress','working')]]:
             self.assertIsNone(self.request(messages=messages))
+
+
+class ProgressTimeline(unittest.TestCase):
+    def test_turns_and_inline_results(self):
+        rows = [('You','first'), ('Progress','start'), ('Progress','finish'),
+                ('Old Charlie','reply'), ('You','next'), ('Progress','again')]
+        notices = [(2,1,('/answer','Answered.')), (4,2,('Notice','error'))]
+        view = controls.timeline(rows, notices, set(), 20)
+        self.assertEqual([body for _,body,_ in view],
+                         ['first','finish','Answered.','reply','error','next','again'])
+        self.assertEqual(view[1], ('▸ Progress (2)','finish',1))
+        opened = controls.timeline(rows, notices, {1}, 20)
+        self.assertEqual(opened[1], ('▾ Progress (2)','1. start\n\n2. finish',1))
+        self.assertEqual(opened[-1], view[-1])
+
+    def test_poll_batch(self):
+        def step(t):
+            return dict(role='assistant', timestamp=t, phase='commentary',
+                        content=[dict(type='thinking',text='private'),dict(type='text',text=str(t))])
+        rows = [step(1),dict(role='user'),step(2),dict(step(3),display=False),step(4)]
+        self.assertEqual(controls.progress_updates(rows,1), [(2,'2'),(4,'4')])
+
+    def test_toggle_controls(self):
+        play = Controls()
+        timeline = controls.timeline
+        def sample(rows, notices, expanded, limit):
+            return timeline([('Progress','one'),('Progress','two')], notices, expanded, limit)
+        with patch.object(controls,'timeline',sample):
+            play.play(['\x12',' ',c.KEY_MOUSE],[(0,38,4,0,c.BUTTON1_CLICKED)])
+        # The demo harness captures bubble contents, not the left border/title.
+        bodies = [[text for _,_,text in frame] for frame in play.frames]
+        self.assertEqual(bodies, [['two'], ['two'], ['1. one','2. two'], ['two']])

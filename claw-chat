@@ -250,12 +250,15 @@ def alert_reply(name='',text=''):
 
 def poll_progress(room, sid, since, done):
     params=json.dumps({'sessionKey':sid,'limit':12})
+    seen=set()
     while not done.wait(3):
         try:
             out=subprocess.run(['openclaw','gateway','call','chat.history','--params',params,'--json'],
                                capture_output=True,text=True,timeout=10,check=True)
-            text=controls.latest_progress(json.loads(out.stdout)['messages'],since)
-            if text and not done.is_set(): events.put((room,(done,text)))
+            for update in controls.progress_updates(json.loads(out.stdout)['messages'],since):
+                if update not in seen and not done.is_set():
+                    seen.add(update)
+                    events.put((room,(done,update[1])))
         except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
             continue
 
@@ -363,14 +366,16 @@ def main(s):
         try:
             out=subprocess.run(['openclaw','gateway','call','chat.history','--params',json.dumps({'sessionKey':ids[r],'limit':80}),'--json'],capture_output=True,text=True,timeout=20)
             if out.returncode: raise ValueError(out.stderr[-300:] or 'Gateway unavailable')
-            rows=[]
+            rows=[]; stamps=[]
             for m in json.loads(out.stdout)['messages']:
                 if m.get('display') is False or m.get('role') not in ('user','assistant'): continue
                 v=m.get('content',[])
                 t=history_text(v,ids[r],refs)
-                if t.strip(): rows.append(('You' if m['role']=='user' else 'Progress' if controls.commentary(m) else 'Old Charlie',t))
-            history.put((r,rows,refs))
-        except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))],{}))
+                if t.strip():
+                    stamps.append(m.get("timestamp") or 0)
+                    rows.append(('You' if m['role']=='user' else 'Progress' if controls.commentary(m) else 'Old Charlie',t))
+            history.put((r,rows,refs,stamps))
+        except Exception as e: history.put((r,[('Notice','Could not load history: '+str(e))],{},None))
     running=controls.active_keys(sessions) if args.live else set()
     activity=queue.Queue()
     unread={i for i,key in enumerate(ids) if meta.get(key,{}).get('unread')}; updates=queue.Queue()
@@ -397,7 +402,9 @@ def main(s):
         try: title=name_session(sid,aid,prompt)
         except (OSError,ValueError,subprocess.SubprocessError): title=None
         titles.put((r,title))
-    notices={}; command_results=queue.Queue()
+    notices={}; expanded={}; command_results=queue.Queue()
+    def notice(r,item):
+        notices.setdefault(r,[]).append((len(chats[r]),time.time()*1000,item))
     def execute_command(r,sid,cmd,question):
         try: msg=slash_rpc(cmd,sid,question)
         except Exception as err: msg=str(err)
@@ -440,7 +447,7 @@ def main(s):
         while not answers.empty():
             r,key,msg=answers.get()
             submitted.discard(key)
-            notices.setdefault(r,[]).append(('/answer',msg))
+            notice(r,('/answer',msg))
         while not snapshots.empty():
             records=snapshots.get()
             if records is None:
@@ -454,7 +461,7 @@ def main(s):
                 tops[r]=None
                 target=question_target()
                 if target and not push_question(record,target):
-                    notices.setdefault(r,[]).append(('Notice','Form too large for Blink. Answer here.'))
+                    notice(r,('Notice','Form too large for Blink. Answer here.'))
             pending_forms=fresh
         while not read_results.empty():
             r=read_results.get_nowait()
@@ -478,7 +485,11 @@ def main(s):
             if not chats[room]: chats[room]=[('Notice','Loading history…')]
             threading.Thread(target=fetch,args=(room,),daemon=True).start()
         while not history.empty():
-            r,messages,refs=history.get_nowait()
+            r,messages,refs,stamps=history.get_nowait()
+            expanded.pop(r,None)
+            # Re-anchor local results when the server history window shifts.
+            notices[r]=[(sum(t<=at for t in stamps) if stamps is not None else len(messages),at,item)
+                        for _,at,item in notices.get(r,[])]
             if r==room: selected=None
             chats[r]=messages; refs_by_room[r]=refs; loading.discard(r); cachekey=None
         while not events.empty():
@@ -487,9 +498,14 @@ def main(s):
                 busy[r]=False
                 if not args.live: incoming(r,chats[r][-1][1])
             elif isinstance(chunk,tuple):
-                if not chunk[0].is_set() and chats[r][-1][0]=='Progress':
-                    chats[r][-1]=('Progress',chunk[1])
-            elif chats[r][-1][0]=='Progress': chats[r][-1]=('Old Charlie',chunk)
+                if chats[r][-1][0] in ('Thinking','Progress'):
+                    if chats[r][-1][0]=='Thinking': chats[r].pop()
+                    chats[r].append(('Progress',chunk[1]))
+            elif args.live:
+                if chats[r][-1][0]=='Thinking':
+                    chats[r].pop()
+                    notices[r]=[(min(i,len(chats[r])),at,item) for i,at,item in notices.get(r,[])]
+                chats[r].append(('Old Charlie',chunk))
             else: chats[r][-1]=('Old Charlie',chats[r][-1][1]+chunk)
         if focus!=room: selected=None; focus=room; until=0
         h,w=s.getmaxyx(); s.erase()
@@ -517,9 +533,9 @@ def main(s):
         while not titles.empty():
             r,title=titles.get_nowait()
             if title: names[r]=title
-            else: notices.setdefault(r,[]).append(("Notice","No generated title was saved."))
+            else: notice(r,("Notice","No generated title was saved."))
         while not command_results.empty():
-            r,cmd,msg=command_results.get_nowait(); notices.setdefault(r,[]).append((cmd,msg))
+            r,cmd,msg=command_results.get_nowait(); notice(r,(cmd,msg))
         record=pending_forms.get(ids[room])
         card=[]
         if record and record['expiresAtMs']>time.time()*1000:
@@ -531,13 +547,16 @@ def main(s):
             cachekey=signature
             anchors=[]
             rows=[]; bubbles=[]
-            for who,msg in chats[room]+notices.get(room,[])+card:
+            folds={}
+            limit=max(1,width*4//5-4)
+            items=controls.timeline(chats[room],notices.get(room,[]),expanded.get(room,()),limit)
+            for who,msg,key in items+[(role,text,None) for role,text in card]:
+                if key is not None: folds[len(bubbles)]=key
                 begin=len(rows)
                 original=IMAGE.sub(lambda m:'[Image]' if m[1].startswith(('data:','claw-preview:')) else m[0],msg)
                 if who=='Old Charlie': who=agents[agent]
                 mine=who=='You'
                 color=c.color_pair(2 if mine else 1)
-                limit=max(1,width*4//5-4)
                 images=[]
                 def extract(match):
                     if match[1] in refs_by_room.get(room,{}):
@@ -560,7 +579,8 @@ def main(s):
                 rows.extend([(pad+'╰'+'─'*(span+2)+'╯',color),('',0)])
                 bubbles.append((begin,len(rows)-1,len(pad),span+4,original))
         visible=max(0,h-10); end=max(0,len(rows)-visible)
-        top=end if tops[room] is None else min(tops[room],end)
+        if tops[room] is not None and tops[room]>=end: tops[room]=None
+        top=end if tops[room] is None else tops[room]
         for j,(line,a,*body) in enumerate(rows[top:top+visible]):
             highlight=0
             if selected is not None:
@@ -578,6 +598,7 @@ def main(s):
         if attached: hint=f'{len(attached)} PNG · ^O add · ^Y remove last'
         else: hint+=' · ^O image'
         if selected is not None: hint='Copy · ↑/↓ select · ^C copy · Esc cancel'
+        if selected in folds: hint='Space expand/collapse · ^C copy · Esc cancel'
         put(h-5,x,status if time.monotonic()<until else hint,c.color_pair(3)|c.A_BOLD)
         draftlines=[t for line in drafts[room].split('\n') for t in [line[i:i+width] for i in range(0,len(line),width)] or ['']]
         pos=min(positions.get(room,len(drafts[room])),len(drafts[room]))
@@ -652,7 +673,10 @@ def main(s):
             elif x<=mx and 4<=my<h-6:
                 selected=next((i for i,(lo,hi,left,size,_) in enumerate(bubbles)
                                if lo<=my-4+top<hi and left<=mx-x<left+size),None)
-                until=0; continue
+                if selected in folds and my-4+top==bubbles[selected][0]:
+                    k=' '
+                else:
+                    until=0; continue
             elif h-4<=my<=h-3 and mx>=x: selected=None; continue
             elif my==h-1 and 43<=mx<49: k='\x16'
             elif my==h-1 and 32<=mx<42: k='\x14'
@@ -662,6 +686,14 @@ def main(s):
                 agent=anames[agentstart+my-5]; picker=False; start=0; continue
             elif side and mx<side and not picker and 5<=my<5+min(cap,len(order)-start): room=order[start+my-5]; continue
             else: continue
+        if selected in folds and k==' ':
+            opened=expanded.setdefault(room,set())
+            key=folds[selected]
+            if key not in opened: tops[room]=top
+            elif top==end: tops[room]=None
+            opened.symmetric_difference_update({key})
+            selected=None; cachekey=None; until=0
+            continue
         if k=='\x12' or selected is not None and k in (c.KEY_UP,c.KEY_DOWN):
             if not bubbles: continue
             if selected is None:
@@ -758,7 +790,7 @@ def main(s):
                 else:
                     threading.Thread(target=execute_command,args=(room,ids[room],cmd,arg),daemon=True).start()
                     msg='Stop requested…' if cmd=='/stop' else 'Side question: '+arg
-                notices.setdefault(room,[]).append((cmd,msg)); continue
+                notice(room,(cmd,msg)); continue
         if k=='\x18':
             if painted: draw_images([],painted)
             break
@@ -800,7 +832,7 @@ def main(s):
                     if args.live:
                         threading.Thread(target=generate_title,args=(room,ids[room],agent,prompt),daemon=True).start()
                 meta[ids[room]]['lastInteractionAt']=int(time.time()*1000); start=0
-                chats[room].extend([('You',prompt+(' · %d image(s)'%len(attached) if attached else '')),('Progress','Thinking…') if args.live else ('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
+                chats[room].extend([('You',prompt+(' · %d image(s)'%len(attached) if attached else '')),('Thinking','Thinking…') if args.live else ('Old Charlie','')]); drafts[room]=''; busy[room]=True; tops[room]=None
                 threading.Thread(target=reply,args=(room,ids[room],prompt,pictures.by_room.pop(room,[])),daemon=True).start()
         elif k==c.KEY_LEFT: positions[room]=max(0,pos-1)
         elif k==c.KEY_RIGHT: positions[room]=min(len(drafts[room]),pos+1)
