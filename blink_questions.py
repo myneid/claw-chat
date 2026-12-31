@@ -1,5 +1,6 @@
 """Opt-in bridge for structured OpenClaw questions during a ClawChat turn."""
 import json
+import shlex
 import subprocess
 import time
 
@@ -36,7 +37,7 @@ def form_for(record):
         if len({o['label'].strip() for o in choices}) != len(choices):
             return None
         form.append({'question': q['question'], 'options': choices,
-                     'multiSelect': bool(q.get('multiSelect')), 'other': False})
+                     'multiSelect': bool(q.get('multiSelect')), 'other': q.get('isOther') is True})
     return {'questions': form}
 
 
@@ -49,10 +50,15 @@ def answers_for(record, reply):
         values = {o['label']: o.get('value', o['label']) for o in q['options']}
         if (not isinstance(selected, list) or not selected
                 or not q.get('multiSelect') and len(selected) != 1
-                or len(set(selected)) != len(selected)
-                or any(label not in values for label in selected)):
+                or any(not isinstance(v, str) or not v.strip() for v in selected)
+                or len(set(selected)) != len(selected)):
             raise ValueError('Invalid selection')
-        answers[q['questionId']] = [values[label] for label in selected]
+        if any(label not in values for label in selected):
+            if q.get('isOther') is not True or len(selected) != 1:
+                raise ValueError('Custom answer not permitted')
+            answers[q['questionId']] = [selected[0].strip()]
+        else:
+            answers[q['questionId']] = [values[label] for label in selected]
     return {'id': record['id'], 'answers': {'answers': answers}}
 
 
@@ -112,17 +118,29 @@ def display(record):
         for i, opt in enumerate(q['options'], 1):
             detail = opt.get('description')
             lines.append(f"{i}. {opt['label']}" + (f" — {detail}" if detail else ''))
+        if q.get('isOther') is True:
+            lines.append('Other — /answer other <your text>' if len(record['questions']) == 1
+                         else 'Other — use "other:your text" instead of a number')
     lines.append('Use /answer ' + ' '.join('1,2' if q.get('multiSelect') and len(q['options'])>1 else '1'
                                          for q in record['questions']) + ' (example)')
     return '\n'.join(lines)
 
 
 def numbered(record, text):
-    groups = text.split()
+    if len(record['questions']) == 1 and text.split(None, 1)[:1] == ['other']:
+        parts = text.split(None, 1)
+        groups = ['other:' + (parts[1] if len(parts) == 2 else '')]
+    else:
+        groups = shlex.split(text)
     if len(groups) != len(record['questions']):
         raise ValueError('One group per question')
     reply = []
     for q, group in zip(record['questions'], groups):
+        if group.startswith('other:'):
+            if q.get('isOther') is not True:
+                raise ValueError('Fixed choices only')
+            reply.append([group[6:]])
+            continue
         options = {str(i): o['label'] for i, o in enumerate(q['options'], 1)}
         reply.append([options[n] for n in group.split(',')])
     return answers_for(record, reply)

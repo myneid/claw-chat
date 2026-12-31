@@ -169,6 +169,22 @@ def question_target():
     return None
 
 
+def direct_questions():
+    if not args.live or args.quiet or args.private_alerts or args.blink_questions:
+        return False
+    pane = os.getenv('TMUX_PANE', '')
+    if not os.getenv('TMUX') or not re.fullmatch(r'%[0-9]{1,10}', pane):
+        return False
+    try:
+        flags = subprocess.check_output(
+            ['tmux', 'display-message', '-p', '-t', pane,
+             '#{pane_pipe} #{@osc7501_bell} #{@osc7501_questions}'],
+            text=True, stderr=subprocess.DEVNULL, timeout=1)
+        return flags.strip() == '0 on on'
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def push_question(record, target):
     packet = question_pipe.packet(target, record)
     if packet:
@@ -293,7 +309,7 @@ def reply(room, sid, prompt, attachments=()):
     finally:
         done.set(); events.put((room,None))
 
-COMMAND_HELP='/answer 2 · /btw <question> (or /side) · /stop · /status · /model · /new · /help or /commands'
+COMMAND_HELP='/answer 2 or /answer other <text> · /btw <question> (or /side) · /stop · /status · /model · /new · /help or /commands'
 def slash_rpc(cmd, sid, question):
     method,params=('chat.abort',{'sessionKey':sid}) if cmd=='/stop' else ('sessions.companion.ask',{'sessionKey':sid,'question':question})
     out=subprocess.run(['openclaw','gateway','call',method,'--params',json.dumps(params),'--timeout','120000','--json'],capture_output=True,text=True,timeout=125)
@@ -410,6 +426,12 @@ def main(s):
         except Exception as err: msg=str(err)
         command_results.put((r,cmd,msg))
     snapshots=queue.Queue()
+    def send_direct(r, record):
+        try:
+            question_pipe.relay(record['id'], blink_questions.form_for(record))
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+            answers.put((r, None, 'Blink unavailable. Answer here.'))
+
     pending_forms={}
     submitted=set()
     answers=queue.Queue()
@@ -462,6 +484,8 @@ def main(s):
                 target=question_target()
                 if target and not push_question(record,target):
                     notice(r,('Notice','Form too large for Blink. Answer here.'))
+                elif not target and direct_questions():
+                    threading.Thread(target=send_direct,args=(r,record),daemon=True).start()
             pending_forms=fresh
         while not read_results.empty():
             r=read_results.get_nowait()
@@ -759,7 +783,7 @@ def main(s):
                         try:
                             params=blink_questions.numbered(record,arg)
                         except (KeyError,ValueError):
-                            msg='Use listed numbers: commas within a question, spaces between questions.'
+                            msg='Use numbers or the Other format shown on the question.'
                         else:
                             submitted.add(record['id'])
                             threading.Thread(target=submit,args=(room,record,params),daemon=True).start()

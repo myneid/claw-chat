@@ -52,13 +52,12 @@ encrypted bell paired to Blink. During live turns you start here, structured
 OpenClaw multiple-choice questions are sent to that bell. Anyone paired to
 it can see the question and answer it; labels may appear on the lock screen.
 Long-press for a single question with up to four choices, or tap to open
-Blink for a longer form or multiple selections. Choose listed answers only.
+Blink for a longer form or multiple selections. Tap to open Blink for a custom answer when Other is available.
 The bridge checks the original pending question before resolving it.
 If answered elsewhere, the Blink prompt may remain until timeout.
 
 Ordinary prose, secret prompts, manual actions, execution approvals and
-rich media prompts are not forwarded. Use OpenClaw itself for these,
-custom input, or if delivery fails. Demo, --quiet and --private-alerts
+rich media prompts are not forwarded. Use OpenClaw itself for these or if delivery fails. Demo, --quiet and --private-alerts
 disable forwarding. Normal reply notifications are unchanged.
 
 The sidebar shows ◌ while a chat is thinking and ● for unread messages.
@@ -84,7 +83,10 @@ ClawChat checks question.list every four seconds, including on startup. The
 first pending supported form per listed chat appears below the messages.
 Type /answer 2 for option two, /answer 1,3 for multiple selections, or
 /answer 2 1,3 for two questions. This works while the agent is waiting.
-The Gateway record is checked again before submission. If you answer on
+When OpenClaw allows Other, type `/answer other I prefer red maple`.
+For several questions use one group per question, for example
+`/answer 2 "other:Red maple"`. Custom text replaces all selections for
+that question. The Gateway record is checked again before submission. If you answer on
 another device the card disappears on refresh.
 
 For interactive OSC 7501 pushes, use one trusted pane. Add
@@ -99,8 +101,10 @@ After installing the reader, enable both pane options:
     tmux set-option -p @osc7501_bell on
     tmux set-option -p @osc7501_questions on
 
-Do not add --blink-questions; it is a legacy direct fallback without this
-reader. With both options on, eligible pending forms across listed chats
+When both options are on and no pipe is attached, ClawChat runs
+`ring ask` directly for new pending forms. With an active pipe the reader
+handles delivery instead. The separate --blink-questions flag limits the
+direct fallback to turns you start here. With both options on, eligible pending forms across listed chats
 (including background chats) may reach all paired devices and lock screens.
 Restarting the client can re-send still pending forms. Turn the questions
 option off before removing the reader. --quiet and --private-alerts disable
